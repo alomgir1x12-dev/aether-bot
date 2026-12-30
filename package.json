@@ -1,14 +1,16 @@
 {
-  "name": "aether-mine-bot",
+  "name": "cloud-miners-bot",
   "version": "1.0.0",
-  "description": "AETHER MINE Bot @AetherMineAppBot",
+  "description": "Cloud Miners Telegram Bot with Firebase Admin Sync, 5s Keep-Alive Ping & 2s Mining Claim Reminder",
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js"
   },
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "dependencies": {
-    "express": "^4.18.2",
-    "node-telegram-bot-api": "^0.64.0",
-    "firebase": "^10.8.1"
+    "express": "^4.19.2",
+    "firebase": "^10.12.2"
   }
 }
