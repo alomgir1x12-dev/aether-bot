@@ -189,9 +189,20 @@ async function handleIncomingUpdate(update) {
   if (!msg || !msg.text || !msg.chat || !msg.chat.id) return;
   const chatId = msg.chat.id;
   const text = String(msg.text).trim();
-  if (text.startsWith("/start")) {
+  if (/^\/start(?:@[A-Za-z0-9_]+)?(\s|$)/i.test(text)) {
     const parts = text.split(/\s+/);
-    const startParam = parts[1] ? parts[1].trim() : "mining";
+    const rawParam = parts[1] ? parts[1].trim() : "";
+    let startParam = "mining";
+    if (/^ref_\d+$/i.test(rawParam)) {
+      const refId = rawParam.slice(4);
+      // Prevent self-referral
+      if (refId && refId !== String(chatId)) {
+        startParam = "ref_" + refId;
+        console.log(`👥 Referral start detected: user ${chatId} invited by ${refId}`);
+      }
+    } else if (rawParam) {
+      startParam = rawParam;
+    }
     const firstName = (msg.from && msg.from.first_name) || "Miner";
     const welcomeText =
       `☁️ <b>Welcome to Cloud Miners!</b>\n\n` +
