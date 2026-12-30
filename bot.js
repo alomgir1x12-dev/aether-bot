@@ -1,31 +1,43 @@
 const express = require("express");
 const { initializeApp } = require("firebase/app");
-const { getFirestore, doc, getDoc, setDoc, collection, onSnapshot } = require("firebase/firestore");
+const {
+  getFirestore,
+  doc,
+  getDoc,
+  setDoc,
+  collection,
+  onSnapshot,
+} = require("firebase/firestore");
 
-// ===== FIREBASE CONFIG - Render Env থেকে আসবে =====
+// ===== FIREBASE CONFIG (DIRECT + OPTIONAL RENDER ENV OVERRIDE) =====
 const firebaseConfig = {
-  apiKey: process.env.FIREBASE_API_KEY,
-  authDomain: process.env.FIREBASE_AUTH_DOMAIN,
-  projectId: process.env.FIREBASE_PROJECT_ID,
-  storageBucket: process.env.FIREBASE_STORAGE_BUCKET,
-  messagingSenderId: process.env.FIREBASE_MESSAGING_SENDER_ID,
-  appId: process.env.FIREBASE_APP_ID,
-  measurementId: process.env.FIREBASE_MEASUREMENT_ID,
+  apiKey: process.env.FIREBASE_API_KEY || "AIzaSyDIzPEpZQwNw-xsz9oVdHsw8nabJOtGwpo",
+  authDomain: process.env.FIREBASE_AUTH_DOMAIN || "clouds-mine.firebaseapp.com",
+  projectId: process.env.FIREBASE_PROJECT_ID || "clouds-mine",
+  storageBucket: process.env.FIREBASE_STORAGE_BUCKET || "clouds-mine.firebasestorage.app",
+  messagingSenderId: process.env.FIREBASE_MESSAGING_SENDER_ID || "1077046321675",
+  appId: process.env.FIREBASE_APP_ID || "1:1077046321675:web:4628e32081f10594cf9d0e",
+  measurementId: process.env.FIREBASE_MEASUREMENT_ID || "G-DZDWS83Q6E",
 };
+
 const fbApp = initializeApp(firebaseConfig);
 const db = getFirestore(fbApp);
 
-// ===== EXPRESS WEB SERVER + 5 SECOND SELF-PING [FIXED] =====
+const FIRESTORE_SETTINGS_REST_URL =
+  `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/config/settings`;
+
+// ===== EXPRESS WEB SERVER + 5 SECOND SELF-PING =====
 const app = express();
 app.get("/", (req, res) => {
-  res.send("Cloud Miners Bot is Online ✅");
+  res.send(`Cloud Miners Bot is Online ✅ | Token Loaded: ${botToken ? "YES" : "NO"}`);
 });
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`Web Server Live on Port ${PORT}`);
 });
 
-// Proti 5 second por por nijeke ping dibe - FIXED
+// Proti 5 second por por nijeke ping dibe
 setInterval(() => {
   const host = process.env.RENDER_EXTERNAL_HOSTNAME;
   const url = process.env.RENDER_EXTERNAL_URL || (host ? `https://${host}` : null);
@@ -40,14 +52,29 @@ setInterval(() => {
 // ===== PING SES =====
 
 // ===== BOT STATE =====
-let botToken = process.env.BOT_TOKEN || "";
-let webAppBaseUrl = process.env.WEB_APP_URL || "";
+let botToken = (process.env.BOT_TOKEN || "").trim();
+let webAppBaseUrl = (process.env.WEB_APP_URL || "").trim();
 let payChannelUrl = "https://t.me/Cloud_Miners_Pay";
 let botUsername = "Cloud_Miners_bot";
+
 let lastUpdateId = 0;
-let isPolling = false;
+let pollingToken = "";
 let devicesCache = new Map();
 let sendingReminderFor = new Set();
+
+if (botToken) {
+  console.log("✅ Bot Token loaded from ENV (BOT_TOKEN).");
+}
+
+function applyToken(nextToken, source) {
+  const clean = String(nextToken || "").trim();
+  if (!clean) return;
+  if (clean !== botToken) {
+    botToken = clean;
+    lastUpdateId = 0; // reset offset cleanly for new token
+    console.log(`✅ Bot Token loaded/updated from ${source}!`);
+  }
+}
 
 async function tgCall(method, payload) {
   if (!botToken) return null;
@@ -59,7 +86,9 @@ async function tgCall(method, payload) {
     });
     if (!res.ok) return null;
     return await res.json();
-  } catch (err) { return null; }
+  } catch (_) {
+    return null;
+  }
 }
 
 function buildMiniAppButton(text, startParam) {
@@ -67,26 +96,54 @@ function buildMiniAppButton(text, startParam) {
   const isHostedHttps = cleanBase.startsWith("https://") && !cleanBase.includes("t.me/");
   if (isHostedHttps) {
     const sep = cleanBase.includes("?") ? "&" : "?";
-    const targetUrl = startParam ? `${cleanBase}${sep}startapp=${encodeURIComponent(startParam)}` : cleanBase;
+    const targetUrl = startParam
+      ? `${cleanBase}${sep}startapp=${encodeURIComponent(startParam)}`
+      : cleanBase;
     return { text, web_app: { url: targetUrl } };
   }
-  const fallbackUrl = startParam ? `https://t.me/${botUsername}?startapp=${encodeURIComponent(startParam)}` : `https://t.me/${botUsername}?startapp=mining`;
+  const fallbackUrl = startParam
+    ? `https://t.me/${botUsername}?startapp=${encodeURIComponent(startParam)}`
+    : `https://t.me/${botUsername}?startapp=mining`;
   return { text, url: fallbackUrl };
 }
 
-function watchAdminSettings() {
-  const settingsRef = doc(db, "config", "settings");
-  onSnapshot(settingsRef, (snap) => {
-    if (!snap.exists()) return;
-    const data = snap.data() || {};
-    const nextToken = String(data.botToken || "").trim();
-    if (nextToken && nextToken !== botToken) {
-      botToken = nextToken;
-      console.log("✅ Bot Token loaded/updated from Admin Firebase!");
+// ===== 1) LOAD TOKEN FROM FIRESTORE (SDK + REST FALLBACK) =====
+function applySettingsData(data, source) {
+  if (!data || typeof data !== "object") return;
+  if (data.botToken) applyToken(data.botToken, source);
+  if (data.webAppUrl && String(data.webAppUrl).trim()) {
+    webAppBaseUrl = String(data.webAppUrl).trim();
+  }
+  if (data.payChannelUrl && String(data.payChannelUrl).trim()) {
+    payChannelUrl = String(data.payChannelUrl).trim();
+  }
+}
+
+async function fetchSettingsViaRest() {
+  try {
+    const res = await fetch(FIRESTORE_SETTINGS_REST_URL);
+    if (!res.ok) {
+      const errTxt = await res.text();
+      console.error(`❌ Firestore REST error (${res.status}):`, errTxt.slice(0, 200));
+      return false;
     }
-    if (data.webAppUrl && String(data.webAppUrl).trim()) webAppBaseUrl = String(data.webAppUrl).trim();
-    if (data.payChannelUrl && String(data.payChannelUrl).trim()) payChannelUrl = String(data.payChannelUrl).trim();
-  }, (err) => { console.error("Config snapshot error:", err.message); });
+    const json = await res.json();
+    const fields = (json && json.fields) || {};
+    const parsed = {
+      botToken: fields.botToken && fields.botToken.stringValue ? fields.botToken.stringValue : "",
+      webAppUrl: fields.webAppUrl && fields.webAppUrl.stringValue ? fields.webAppUrl.stringValue : "",
+      payChannelUrl: fields.payChannelUrl && fields.payChannelUrl.stringValue ? fields.payChannelUrl.stringValue : "",
+    };
+    if (parsed.botToken) {
+      applySettingsData(parsed, "Firestore REST API");
+      return true;
+    }
+    console.warn("⚠️ Firestore config/settings found, but botToken field is empty.");
+    return false;
+  } catch (err) {
+    console.error("❌ Firestore REST fetch failed:", err.message);
+    return false;
+  }
 }
 
 async function loadInitialSettings() {
@@ -94,14 +151,37 @@ async function loadInitialSettings() {
     const snap = await getDoc(doc(db, "config", "settings"));
     if (snap.exists()) {
       const data = snap.data() || {};
-      if (data.botToken) botToken = String(data.botToken).trim();
-      if (data.webAppUrl) webAppBaseUrl = String(data.webAppUrl).trim();
-      if (data.payChannelUrl) payChannelUrl = String(data.payChannelUrl).trim();
-      console.log(botToken ? "✅ Initial Bot Token loaded." : "⚠️ No Bot Token in Admin yet.");
+      applySettingsData(data, "Firestore SDK");
+      if (!data.botToken) {
+        console.warn("⚠️ Admin config/settings has no botToken yet. Trying REST...");
+        await fetchSettingsViaRest();
+      }
+      return;
     }
-  } catch (err) { console.error("Initial config load error:", err.message); }
+    console.warn("⚠️ config/settings document does not exist yet.");
+  } catch (err) {
+    console.error("❌ Firestore SDK initial load error:", err.code || "", err.message);
+    await fetchSettingsViaRest();
+  }
 }
 
+function watchAdminSettings() {
+  const settingsRef = doc(db, "config", "settings");
+  onSnapshot(
+    settingsRef,
+    (snap) => {
+      if (!snap.exists()) return;
+      applySettingsData(snap.data() || {}, "Firestore SDK (live)");
+    },
+    (err) => {
+      console.error("❌ Config snapshot error:", err.code || "", err.message);
+    }
+  );
+  // Extra safety: re-check REST every 10s so token updates always arrive
+  setInterval(fetchSettingsViaRest, 10 * 1000);
+}
+
+// ===== 2) /START WELCOME MESSAGE HANDLER =====
 async function handleIncomingUpdate(update) {
   const msg = update && update.message;
   if (!msg || !msg.text || !msg.chat || !msg.chat.id) return;
@@ -111,21 +191,44 @@ async function handleIncomingUpdate(update) {
     const parts = text.split(/\s+/);
     const startParam = parts[1] ? parts[1].trim() : "mining";
     const firstName = (msg.from && msg.from.first_name) || "Miner";
-    const welcomeText = `👋 <b>Welcome to CLOUD MINERS, ${firstName}!</b>\n\n` + `☁️ Mine Cloud CREDIT every <b>2h 20m</b> right inside Telegram.\n` + `⚡ Complete quick tasks &amp; ad missions to boost earnings.\n` + `⬆️ Upgrade your node level for higher global multiplier.\n` + `👥 Invite friends: <b>100 CREDIT</b> + <b>5% lifetime commission</b> from Day 1!\n\n` + `Tap below to launch the app and start mining.`;
+    const welcomeText =
+      `👋 <b>Welcome to CLOUD MINERS, ${firstName}!</b>\n\n` +
+      `☁️ Mine Cloud CREDIT every <b>2h 20m</b> right inside Telegram.\n` +
+      `⚡ Complete quick tasks &amp; ad missions to boost earnings.\n` +
+      `⬆️ Upgrade your node level for higher global multiplier.\n` +
+      `👥 Invite friends: <b>100 CREDIT</b> + <b>5% lifetime commission</b> from Day 1!\n\n` +
+      `Tap below to launch the app and start mining.`;
     await tgCall("sendMessage", {
-      chat_id: chatId, text: welcomeText, parse_mode: "HTML", disable_web_page_preview: true, protect_content: true,
-      reply_markup: { inline_keyboard: [[buildMiniAppButton("🚀 START MINING", startParam)], [{ text: "🌐 Community / Pay Channel", url: payChannelUrl }]] },
+      chat_id: chatId,
+      text: welcomeText,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+      protect_content: true,
+      reply_markup: {
+        inline_keyboard: [
+          [buildMiniAppButton("🚀 START MINING", startParam)],
+          [{ text: "🌐 Community / Pay Channel", url: payChannelUrl }],
+        ],
+      },
     });
   }
 }
 
 async function pollTelegramUpdates() {
-  if (isPolling) return;
-  isPolling = true;
   while (true) {
-    if (!botToken) { await new Promise((r) => setTimeout(r, 3000)); continue; }
+    if (!botToken) {
+      await new Promise((r) => setTimeout(r, 3000));
+      continue;
+    }
+    const activeToken = botToken;
+    if (pollingToken !== activeToken) {
+      pollingToken = activeToken;
+      console.log("🚀 Telegram polling started!");
+    }
     try {
-      const res = await fetch(`https://api.telegram.org/bot${botToken}/getUpdates?offset=${lastUpdateId + 1}&timeout=25&allowed_updates=${encodeURIComponent(JSON.stringify(["message"]))}`);
+      const res = await fetch(
+        `https://api.telegram.org/bot${activeToken}/getUpdates?offset=${lastUpdateId + 1}&timeout=25&allowed_updates=${encodeURIComponent(JSON.stringify(["message"]))}`
+      );
       if (res.ok) {
         const data = await res.json();
         if (data && data.ok && Array.isArray(data.result)) {
@@ -134,19 +237,32 @@ async function pollTelegramUpdates() {
             await handleIncomingUpdate(upd);
           }
         }
-      } else { await new Promise((r) => setTimeout(r, 3000)); }
-    } catch (_) { await new Promise((r) => setTimeout(r, 3000)); }
+      } else {
+        const errTxt = await res.text();
+        console.error(`❌ Telegram getUpdates error (${res.status}):`, errTxt.slice(0, 180));
+        await new Promise((r) => setTimeout(r, 4000));
+      }
+    } catch (_) {
+      await new Promise((r) => setTimeout(r, 3000));
+    }
   }
 }
 
+// ===== 3) REALTIME DEVICES CACHE + 2-SECOND MINING CLAIM REMINDER =====
 function watchDevices() {
   const devicesCol = collection(db, "devices");
-  onSnapshot(devicesCol, (snap) => {
-    snap.docChanges().forEach((change) => {
-      if (change.type === "removed") devicesCache.delete(change.doc.id);
-      else devicesCache.set(change.doc.id, change.doc.data() || {});
-    });
-  }, (err) => { console.error("Devices snapshot error:", err.message); });
+  onSnapshot(
+    devicesCol,
+    (snap) => {
+      snap.docChanges().forEach((change) => {
+        if (change.type === "removed") devicesCache.delete(change.doc.id);
+        else devicesCache.set(change.doc.id, change.doc.data() || {});
+      });
+    },
+    (err) => {
+      console.error("❌ Devices snapshot error:", err.code || "", err.message);
+    }
+  );
 }
 
 async function checkMiningReminders() {
@@ -158,29 +274,47 @@ async function checkMiningReminders() {
     const sessionState = String(st.sessionState || "");
     const sessionEnd = Number(st.sessionEnd || 0);
     const alreadySentForEnd = Number(devData.claimReminderSentForEnd || 0);
-    if ((sessionState === "RUNNING" || sessionState === "CLAIMABLE") && sessionEnd > 0 && now >= sessionEnd && alreadySentForEnd !== sessionEnd && !sendingReminderFor.has(`${deviceId}_${sessionEnd}`)) {
+    if (
+      (sessionState === "RUNNING" || sessionState === "CLAIMABLE") &&
+      sessionEnd > 0 &&
+      now >= sessionEnd &&
+      alreadySentForEnd !== sessionEnd &&
+      !sendingReminderFor.has(`${deviceId}_${sessionEnd}`)
+    ) {
       const targetChatId = String(devData.primaryChatId || st.primaryChatId || "").trim();
       if (!targetChatId || !/^\d+$/.test(targetChatId)) continue;
       const lockKey = `${deviceId}_${sessionEnd}`;
       sendingReminderFor.add(lockKey);
       try {
-        const reminderText = `🔔 CLOUD MINERS ☁ Reminder!\n\n` + `Your dive is complete! Claim your Cloud CREDIT and dive again to keep earning! ☁`;
+        const reminderText =
+          `🔔 CLOUD MINERS ☁ Reminder!\n\n` +
+          `Your dive is complete! Claim your Cloud CREDIT and dive again to keep earning! ☁`;
         const sent = await tgCall("sendMessage", {
-          chat_id: targetChatId, text: reminderText, disable_web_page_preview: true, protect_content: true,
-          reply_markup: { inline_keyboard: [[buildMiniAppButton("Claim Cloud CREDIT Now", "mining")]] },
+          chat_id: targetChatId,
+          text: reminderText,
+          disable_web_page_preview: true,
+          protect_content: true,
+          reply_markup: {
+            inline_keyboard: [[buildMiniAppButton("Claim Cloud CREDIT Now", "mining")]],
+          },
         });
         if (sent && sent.ok) {
           await setDoc(doc(db, "devices", deviceId), { claimReminderSentForEnd: sessionEnd }, { merge: true });
           devData.claimReminderSentForEnd = sessionEnd;
           console.log(`🔔 Claim reminder sent to ${targetChatId} (device ${deviceId})`);
         }
-      } catch (err) { console.error("Reminder send error:", err.message); }
-      finally { sendingReminderFor.delete(lockKey); }
+      } catch (err) {
+        console.error("Reminder send error:", err.message);
+      } finally {
+        sendingReminderFor.delete(lockKey);
+      }
     }
   }
 }
+
 setInterval(checkMiningReminders, 2000);
 
+// ===== BOOTSTRAP =====
 (async () => {
   await loadInitialSettings();
   watchAdminSettings();
