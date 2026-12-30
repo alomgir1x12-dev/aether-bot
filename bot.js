@@ -53,7 +53,7 @@ setInterval(() => {
 
 // ===== BOT STATE =====
 let botToken = (process.env.BOT_TOKEN || "").trim();
-let webAppBaseUrl = (process.env.WEB_APP_URL || "").trim();
+let webAppBaseUrl = (process.env.WEB_APP_URL || "https://cloudsminers.netlify.app").trim();
 let payChannelUrl = "https://t.me/Cloud_Miners_Pay";
 let botUsername = "Cloud_Miners_bot";
 
@@ -99,8 +99,10 @@ function buildMiniAppButton(text, startParam) {
     const targetUrl = startParam
       ? `${cleanBase}${sep}startapp=${encodeURIComponent(startParam)}`
       : cleanBase;
+    // web_app button opens Mini App directly inside Telegram (no copyable URL on long-press)
     return { text, web_app: { url: targetUrl } };
   }
+  console.warn("⚠️ WEB_APP_URL is missing! Set WEB_APP_URL (https://your-hosted-index.html) in Render Env or Firestore config/settings.webAppUrl so Telegram renders a true Mini App button without Copy link on long-press.");
   const fallbackUrl = startParam
     ? `https://t.me/${botUsername}?startapp=${encodeURIComponent(startParam)}`
     : `https://t.me/${botUsername}?startapp=mining`;
@@ -192,12 +194,17 @@ async function handleIncomingUpdate(update) {
     const startParam = parts[1] ? parts[1].trim() : "mining";
     const firstName = (msg.from && msg.from.first_name) || "Miner";
     const welcomeText =
-      `👋 <b>Welcome to CLOUD MINERS, ${firstName}!</b>\n\n` +
-      `☁️ Mine Cloud CREDIT every <b>2h 20m</b> right inside Telegram.\n` +
-      `⚡ Complete quick tasks &amp; ad missions to boost earnings.\n` +
-      `⬆️ Upgrade your node level for higher global multiplier.\n` +
-      `👥 Invite friends: <b>100 CREDIT</b> + <b>5% lifetime commission</b> from Day 1!\n\n` +
-      `Tap below to launch the app and start mining.`;
+      `☁️ <b>Welcome to Cloud Miners!</b>\n\n` +
+      `Hello ${firstName}\n\n` +
+      `🪙 Mine the clouds, earn <b>Cloud CREDIT</b>, invite your crew, and withdraw real <b>USDT</b>!\n\n` +
+      `🎮 <b>How it works:</b>\n\n` +
+      `• Mine Cloud CREDIT every 2h 20m\n` +
+      `• Complete tasks &amp; ad missions to stack more CREDIT\n` +
+      `• Upgrade your node level for bigger rewards\n` +
+      `• Invite friends for <b>100 CREDIT</b> + <b>5% lifetime commission</b>\n` +
+      `• Withdraw your earnings directly as <b>USDT (BEP20)</b>!\n\n` +
+      `Convert Cloud CREDIT ➜ USDT 💲\n\n` +
+      `👇 Tap the button below to start mining! 👇`;
     await tgCall("sendMessage", {
       chat_id: chatId,
       text: welcomeText,
@@ -206,7 +213,7 @@ async function handleIncomingUpdate(update) {
       protect_content: true,
       reply_markup: {
         inline_keyboard: [
-          [buildMiniAppButton("🚀 START MINING", startParam)],
+          [buildMiniAppButton("🚀 Start Cloud Mining", startParam)],
           [{ text: "🌐 Community / Pay Channel", url: payChannelUrl }],
         ],
       },
