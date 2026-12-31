@@ -210,18 +210,24 @@ async function handleIncomingUpdate(update) {
       startParam = rawParam;
     }
     const firstName = (msg.from && msg.from.first_name) || "Miner";
-    const welcomeText =
-      `☁️ <b>Welcome to Cloud Miners!</b>\n\n` +
-      `Hello ${firstName}\n\n` +
-      `🪙 Mine the clouds, earn <b>Cloud CREDIT</b>, invite your crew, and withdraw real <b>USDT</b>!\n\n` +
-      `🎮 <b>How it works:</b>\n\n` +
-      `• Mine Cloud CREDIT every 2h 20m\n` +
-      `• Complete tasks &amp; ad missions to stack more CREDIT\n` +
-      `• Upgrade your node level for bigger rewards\n` +
-      `• Invite friends: <b>100 CR</b> + <b>50 CR</b> (1st withdraw) + <b>2 CR / 70 CR</b>\n` +
-      `• Withdraw your earnings directly as <b>USDT (BEP20)</b>!\n\n` +
-      `Convert Cloud CREDIT ➜ USDT 💲\n\n` +
-      `👇 Tap the button below to start mining! 👇`;
+    const welcomeText = [
+      `☁️ <b>Welcome to Cloud Miners!</b>`,
+      ``,
+      `👋 Hello <b>${firstName}</b>`,
+      ``,
+      `🪙 Mine the clouds, earn <b>Cloud CREDIT</b>, invite friends, and withdraw real <b>USDT</b>!`,
+      ``,
+      `🎮 <b>How it works:</b>`,
+      `• ⛏️ Mine Cloud CREDIT every <b>2h 20m</b>`,
+      `• 🎯 Complete tasks &amp; ad missions to earn more`,
+      `• ⬆️ Upgrade your node level for bigger rewards`,
+      `• 👥 Invite friends: <b>100 CR</b> + <b>50 CR</b> (1st withdraw) + <b>2 CR / 70 CR</b>`,
+      `• 💸 Withdraw directly as <b>USDT (BEP20)</b>`,
+      ``,
+      `💱 Convert Cloud CREDIT ➜ <b>USDT</b>`,
+      ``,
+      `👇 Tap the button below to start mining!`,
+    ].join("\n");
     await tgCall("sendMessage", {
       chat_id: chatId,
       text: welcomeText,
@@ -230,7 +236,7 @@ async function handleIncomingUpdate(update) {
       protect_content: true,
       reply_markup: {
         inline_keyboard: [
-          [buildMiniAppButton("🚀 Start Cloud Mining", startParam)],
+          [buildMiniAppButton("☁ Start Cloud Mining", startParam)],
           [{ text: "🌐 Community / Pay Channel", url: payChannelUrl }],
         ],
       },
@@ -311,12 +317,16 @@ async function checkMiningReminders() {
       const lockKey = `${deviceId}_${sessionEnd}`;
       sendingReminderFor.add(lockKey);
       try {
-        const reminderText =
-          `🔔 CLOUD MINERS ☁ Reminder!\n\n` +
-          `Your dive is complete! Claim your Cloud CREDIT and dive again to keep earning! ☁`;
+        const reminderText = [
+          `🔔 <b>CLOUD MINERS — Reminder!</b>`,
+          ``,
+          `☁️ Your mining cycle is complete!`,
+          `Claim your <b>Cloud CREDIT</b> and start again to keep earning.`,
+        ].join("\n");
         const sent = await tgCall("sendMessage", {
           chat_id: targetChatId,
           text: reminderText,
+          parse_mode: "HTML",
           disable_web_page_preview: true,
           protect_content: true,
           reply_markup: {
