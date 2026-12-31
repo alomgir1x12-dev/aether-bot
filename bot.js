@@ -218,13 +218,20 @@ async function handleIncomingUpdate(update) {
       `🪙 Mine the clouds, earn <b>Cloud CREDIT</b>, invite friends, and withdraw real <b>USDT</b>!`,
       ``,
       `🎮 <b>How it works:</b>`,
+      
       `• ⛏️ Mine Cloud CREDIT every <b>2h 20m</b>`,
+      
       `• 🎯 Complete tasks &amp; ad missions to earn more`,
+      
       `• ⬆️ Upgrade your node level for bigger rewards`,
+      
       `• 👥 Invite friends: <b>100 CR</b> + <b>50 CR</b> (1st withdraw) + <b>2 CR / 70 CR</b>`,
+      
       `• 💸 Withdraw directly as <b>USDT (BEP20)</b>`,
+      
       ``,
       `💱 Convert Cloud CREDIT ➜ <b>USDT</b>`,
+      
       ``,
       `👇 Tap the button below to start mining!`,
     ].join("\n");
