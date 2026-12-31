@@ -215,31 +215,21 @@ async function handleIncomingUpdate(update) {
       ``,
       `👋 Hello <b>${firstName}</b>`,
       ``,
-      `🪙 Mine the clouds, earn <b>Cloud CREDIT</b>,
-        invite friends, and withdraw real <b>USDT</b>!`,
+      `🪙 Mine the clouds, earn <b>Cloud CREDIT</b>, invite friends, and withdraw real <b>USDT</b>!`,
       ``,
       `🎮 <b>How it works:</b>`,
-
-      
+      ``,
       `• ⛏️ Mine Cloud CREDIT every <b>2h 20m</b>`,
-
-      
+      ``,
       `• 🎯 Complete tasks &amp; ad missions to earn more`,
-
-      
+      ``,
       `• ⬆️ Upgrade your node level for bigger rewards`,
-
-      
+      ``,
       `• 👥 Invite friends: Earn <b>100 CREDIT</b> + <b>5% lifetime commission</b>`,
-
-      
+      ``,
       `• 💸 Withdraw directly as <b>USDT (BEP20)</b>`,
-
-      
       ``,
       `💱 Convert Cloud CREDIT ➜ <b>USDT</b>`,
-
-      
       ``,
       `👇 Tap the button below to start mining!`,
     ].join("\n");
