@@ -238,7 +238,6 @@ async function handleIncomingUpdate(update) {
       text: welcomeText,
       parse_mode: "HTML",
       disable_web_page_preview: true,
-      protect_content: true,
       reply_markup: {
         inline_keyboard: [
           [buildMiniAppButton("☁ Start Cloud Mining", startParam)],
@@ -333,7 +332,6 @@ async function checkMiningReminders() {
           text: reminderText,
           parse_mode: "HTML",
           disable_web_page_preview: true,
-          protect_content: true,
           reply_markup: {
             inline_keyboard: [[buildMiniAppButton("Claim Cloud CREDIT Now", "mining")]],
           },
