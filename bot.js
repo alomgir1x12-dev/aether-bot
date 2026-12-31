@@ -53,7 +53,8 @@ setInterval(() => {
 
 // ===== BOT STATE =====
 let botToken = (process.env.BOT_TOKEN || "").trim();
-let webAppBaseUrl = (process.env.WEB_APP_URL || "https://cloudsminers.netlify.app").trim();
+const DEFAULT_WEB_APP_URL = "https://cloudsminers.netlify.app/";
+let webAppBaseUrl = (process.env.WEB_APP_URL || DEFAULT_WEB_APP_URL).trim();
 let payChannelUrl = "https://t.me/Cloud_Miners_Pay";
 let botUsername = "Cloud_Miners_bot";
 
@@ -91,30 +92,35 @@ async function tgCall(method, payload) {
   }
 }
 
-function buildMiniAppButton(text, startParam) {
-  const cleanBase = String(webAppBaseUrl || "").trim();
-  const isHostedHttps = cleanBase.startsWith("https://") && !cleanBase.includes("t.me/");
-  if (isHostedHttps) {
-    const sep = cleanBase.includes("?") ? "&" : "?";
-    const targetUrl = startParam
-      ? `${cleanBase}${sep}startapp=${encodeURIComponent(startParam)}`
-      : cleanBase;
-    // web_app button opens Mini App directly inside Telegram (no copyable URL on long-press)
-    return { text, web_app: { url: targetUrl } };
+function normalizeWebAppUrl(raw) {
+  const clean = String(raw || "").trim();
+  if (!clean.startsWith("https://") || clean.includes("t.me/")) return DEFAULT_WEB_APP_URL;
+  // Ensure root origin URL ends with "/" to avoid redirect delay on open
+  try {
+    const u = new URL(clean);
+    if (!u.pathname || u.pathname === "") u.pathname = "/";
+    return u.toString();
+  } catch (_) {
+    return DEFAULT_WEB_APP_URL;
   }
-  console.warn("⚠️ WEB_APP_URL is missing! Set WEB_APP_URL (https://your-hosted-index.html) in Render Env or Firestore config/settings.webAppUrl so Telegram renders a true Mini App button without Copy link on long-press.");
-  const fallbackUrl = startParam
-    ? `https://t.me/${botUsername}?startapp=${encodeURIComponent(startParam)}`
-    : `https://t.me/${botUsername}?startapp=mining`;
-  return { text, url: fallbackUrl };
+}
+
+function buildMiniAppButton(text, startParam) {
+  const cleanBase = normalizeWebAppUrl(webAppBaseUrl);
+  const sep = cleanBase.includes("?") ? "&" : "?";
+  const targetUrl = startParam
+    ? `${cleanBase}${sep}startapp=${encodeURIComponent(startParam)}`
+    : cleanBase;
+  // Direct web_app URL opens instantly inside Telegram (no t.me redirect, no copyable URL on long-press)
+  return { text, web_app: { url: targetUrl } };
 }
 
 // ===== 1) LOAD TOKEN FROM FIRESTORE (SDK + REST FALLBACK) =====
 function applySettingsData(data, source) {
   if (!data || typeof data !== "object") return;
   if (data.botToken) applyToken(data.botToken, source);
-  if (data.webAppUrl && String(data.webAppUrl).trim()) {
-    webAppBaseUrl = String(data.webAppUrl).trim();
+  if (data.webAppUrl && String(data.webAppUrl).trim().startsWith("https://") && !String(data.webAppUrl).includes("t.me/")) {
+    webAppBaseUrl = normalizeWebAppUrl(data.webAppUrl);
   }
   if (data.payChannelUrl && String(data.payChannelUrl).trim()) {
     payChannelUrl = String(data.payChannelUrl).trim();
@@ -212,7 +218,7 @@ async function handleIncomingUpdate(update) {
       `• Mine Cloud CREDIT every 2h 20m\n` +
       `• Complete tasks &amp; ad missions to stack more CREDIT\n` +
       `• Upgrade your node level for bigger rewards\n` +
-      `• Invite friends for <b>100 CREDIT</b> + <b>5% lifetime commission</b>\n` +
+      `• Invite friends: <b>100 CR</b> + <b>50 CR</b> (1st withdraw) + <b>2 CR / 70 CR</b>\n` +
       `• Withdraw your earnings directly as <b>USDT (BEP20)</b>!\n\n` +
       `Convert Cloud CREDIT ➜ USDT 💲\n\n` +
       `👇 Tap the button below to start mining! 👇`;
@@ -252,13 +258,14 @@ async function pollTelegramUpdates() {
         if (data && data.ok && Array.isArray(data.result)) {
           for (const upd of data.result) {
             if (upd.update_id > lastUpdateId) lastUpdateId = upd.update_id;
-            await handleIncomingUpdate(upd);
+            // Handle concurrently so multiple users get instant replies without waiting
+            handleIncomingUpdate(upd).catch(() => {});
           }
         }
       } else {
         const errTxt = await res.text();
         console.error(`❌ Telegram getUpdates error (${res.status}):`, errTxt.slice(0, 180));
-        await new Promise((r) => setTimeout(r, 4000));
+        await new Promise((r) => setTimeout(r, 1000));
       }
     } catch (_) {
       await new Promise((r) => setTimeout(r, 3000));
