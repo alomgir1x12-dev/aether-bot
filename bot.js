@@ -1,3 +1,4 @@
+const zlib = require("zlib");
 const express = require("express");
 const { initializeApp } = require("firebase/app");
 const {
@@ -658,6 +659,266 @@ async function checkQueuedBroadcastsBackup() {
 
 setInterval(checkQueuedBroadcastsBackup, 5000);
 
+
+// ===== 5) REALTIME 3-DIGIT HUMAN VERIFY OTP WORKER (PURE NODE PNG CARD) =====
+const activeOtpIds = new Set();
+let unsubOtp = null;
+
+const OTP_CRC_TABLE = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  OTP_CRC_TABLE[i] = c >>> 0;
+}
+function otpCrc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = OTP_CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function otpPngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const t = Buffer.from(type, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(otpCrc32(Buffer.concat([t, data])), 0);
+  return Buffer.concat([len, t, data, crc]);
+}
+const OTP_SEG_DEF = {
+  "0": [[0.2,0.08,0.8,0.08],[0.8,0.08,0.8,0.92],[0.8,0.92,0.2,0.92],[0.2,0.92,0.2,0.08]],
+  "1": [[0.32,0.22,0.52,0.08],[0.52,0.08,0.52,0.92],[0.28,0.92,0.76,0.92]],
+  "2": [[0.2,0.2,0.3,0.08],[0.3,0.08,0.72,0.08],[0.72,0.08,0.82,0.22],[0.82,0.22,0.8,0.38],[0.8,0.38,0.18,0.92],[0.18,0.92,0.82,0.92]],
+  "3": [[0.2,0.12,0.72,0.08],[0.72,0.08,0.82,0.28],[0.82,0.28,0.68,0.48],[0.38,0.48,0.68,0.48],[0.68,0.48,0.84,0.68],[0.84,0.68,0.74,0.92],[0.74,0.92,0.18,0.90]],
+  "4": [[0.68,0.08,0.14,0.62],[0.14,0.62,0.88,0.62],[0.68,0.08,0.68,0.92]],
+  "5": [[0.8,0.08,0.22,0.08],[0.22,0.08,0.18,0.46],[0.18,0.46,0.72,0.46],[0.72,0.46,0.84,0.64],[0.84,0.64,0.74,0.92],[0.74,0.92,0.18,0.90]],
+  "6": [[0.76,0.12,0.32,0.08],[0.32,0.08,0.18,0.35],[0.18,0.35,0.18,0.78],[0.18,0.78,0.34,0.92],[0.34,0.92,0.72,0.92],[0.72,0.92,0.84,0.72],[0.84,0.72,0.72,0.50],[0.72,0.50,0.20,0.50]],
+  "7": [[0.18,0.08,0.84,0.08],[0.84,0.08,0.36,0.92]],
+  "8": [[0.3,0.08,0.7,0.08],[0.7,0.08,0.82,0.28],[0.82,0.28,0.7,0.48],[0.3,0.48,0.7,0.48],[0.3,0.48,0.18,0.28],[0.18,0.28,0.3,0.08],[0.3,0.48,0.16,0.70],[0.16,0.70,0.3,0.92],[0.3,0.92,0.7,0.92],[0.7,0.92,0.84,0.70],[0.84,0.70,0.7,0.48]],
+  "9": [[0.24,0.90,0.68,0.92],[0.68,0.92,0.82,0.65],[0.82,0.65,0.82,0.22],[0.82,0.22,0.66,0.08],[0.66,0.08,0.28,0.08],[0.28,0.08,0.16,0.28],[0.16,0.28,0.28,0.50],[0.28,0.50,0.80,0.50]],
+  "O": [[0.22,0.1,0.78,0.1],[0.78,0.1,0.82,0.9],[0.78,0.9,0.22,0.9],[0.22,0.9,0.18,0.1]],
+  "T": [[0.12,0.1,0.88,0.1],[0.5,0.1,0.5,0.9]],
+  "P": [[0.2,0.9,0.2,0.1],[0.2,0.1,0.76,0.1],[0.76,0.1,0.82,0.32],[0.82,0.32,0.76,0.52],[0.76,0.52,0.2,0.52]],
+  "-": [[0.22,0.52,0.78,0.52]],
+};
+function otpDistToSeg(px, py, x1, y1, x2, y2) {
+  const vx = x2 - x1, vy = y2 - y1;
+  const wx = px - x1, wy = py - y1;
+  const c1 = wx * vx + wy * vy;
+  if (c1 <= 0) return Math.hypot(px - x1, py - y1);
+  const c2 = vx * vx + vy * vy;
+  if (c2 <= c1) return Math.hypot(px - x2, py - y2);
+  const t = c1 / c2;
+  return Math.hypot(px - (x1 + t * vx), py - (y1 + t * vy));
+}
+function generateOtpCardPng(codeStr) {
+  const W = 640, H = 280;
+  const rgba = Buffer.alloc(W * H * 4);
+  const radius = 28;
+  for (let y = 0; y < H; y++) {
+    const ty = y / H;
+    for (let x = 0; x < W; x++) {
+      const tx = x / W;
+      let dx = 0, dy = 0;
+      if (x < radius) dx = radius - x;
+      else if (x >= W - radius) dx = x - (W - radius - 1);
+      if (y < radius) dy = radius - y;
+      else if (y >= H - radius) dy = y - (H - radius - 1);
+      const cdist = Math.hypot(dx, dy);
+      const idx = (y * W + x) * 4;
+      if (cdist > radius + 0.5) {
+        rgba[idx] = 6; rgba[idx + 1] = 16; rgba[idx + 2] = 32; rgba[idx + 3] = 255;
+        continue;
+      }
+      let r = 6 + tx * 20 + ty * 10;
+      let g = 98 + tx * 66 + ty * 34;
+      let b = 186 + tx * 42 - ty * 8;
+      const w1 = Math.sin(tx * Math.PI * 2.1 + 0.3) * 24 + 92;
+      const w2 = Math.cos(tx * Math.PI * 1.7 - 0.6) * 22 + 206;
+      const wd1 = Math.max(0, 1 - Math.abs(y - w1) / 2.2);
+      const wd2 = Math.max(0, 1 - Math.abs(y - w2) / 2.0);
+      r += (wd1 + wd2) * 32; g += (wd1 + wd2) * 38; b += (wd1 + wd2) * 42;
+      const spot = Math.max(0, 1 - Math.hypot((x - W / 2) / 230, (y - H * 0.57) / 115));
+      r += spot * 44; g += spot * 56; b += spot * 52;
+      const edgeDist = Math.min(x, y, W - 1 - x, H - 1 - y);
+      if (edgeDist >= 10 && edgeDist <= 12.2 && cdist <= radius - 9) {
+        r += 70; g += 88; b += 92;
+      }
+      rgba[idx] = Math.min(255, Math.max(0, Math.round(r)));
+      rgba[idx + 1] = Math.min(255, Math.max(0, Math.round(g)));
+      rgba[idx + 2] = Math.min(255, Math.max(0, Math.round(b)));
+      rgba[idx + 3] = 255;
+    }
+  }
+  function blendPixel(x, y, r, g, b, a) {
+    if (x < 0 || x >= W || y < 0 || y >= H || a <= 0) return;
+    const i = (y * W + x) * 4;
+    const sa = Math.min(1, a), da = 1 - sa;
+    rgba[i] = Math.round(r * sa + rgba[i] * da);
+    rgba[i + 1] = Math.round(g * sa + rgba[i + 1] * da);
+    rgba[i + 2] = Math.round(b * sa + rgba[i + 2] * da);
+    rgba[i + 3] = 255;
+  }
+  const cloudParts = [[62, 54, 15], [82, 44, 19], [103, 54, 14]];
+  for (let y = 22; y <= 72; y++) {
+    for (let x = 42; x <= 122; x++) {
+      let inside = false;
+      for (const [cx, cy, rad] of cloudParts) {
+        if (Math.hypot(x - cx, y - cy) <= rad) { inside = true; break; }
+      }
+      if (!inside && x >= 62 && x <= 103 && y >= 50 && y <= 68) inside = true;
+      if (inside) blendPixel(x, y, 240, 250, 255, 0.96);
+    }
+  }
+  function drawSmoothText(text, startX, startY, cw, ch, gap, thickness, r, g, b, glowSize) {
+    for (let ci = 0; ci < text.length; ci++) {
+      const segs = OTP_SEG_DEF[text[ci]];
+      if (!segs) continue;
+      const ox = startX + ci * (cw + gap);
+      const pad = Math.ceil(thickness + glowSize + 4);
+      const minX = Math.max(0, Math.floor(ox - pad));
+      const maxX = Math.min(W - 1, Math.ceil(ox + cw + pad));
+      const minY = Math.max(0, Math.floor(startY - pad));
+      const maxY = Math.min(H - 1, Math.ceil(startY + ch + pad));
+      for (let y = minY; y <= maxY; y++) {
+        for (let x = minX; x <= maxX; x++) {
+          let best = 1e9;
+          for (const [x1, y1, x2, y2] of segs) {
+            const d = otpDistToSeg(x, y, ox + x1 * cw, startY + y1 * ch, ox + x2 * cw, startY + y2 * ch);
+            if (d < best) best = d;
+          }
+          if (best <= thickness + 1.2) {
+            const aa = Math.max(0, Math.min(1, (thickness + 0.9 - best) / 1.4));
+            blendPixel(x, y, r, g, b, aa);
+          } else if (glowSize > 0 && best <= thickness + glowSize) {
+            const ga = Math.pow(1 - (best - thickness) / glowSize, 2) * 0.42;
+            blendPixel(x, y, 186, 230, 253, ga);
+          }
+        }
+      }
+    }
+  }
+  drawSmoothText("OTP-", 134, 34, 24, 32, 8, 2.8, 224, 242, 254, 4);
+  const cw = 96, ch = 128, gap = 36;
+  const totalW = codeStr.length * cw + (codeStr.length - 1) * gap;
+  drawSmoothText(codeStr, Math.round((W - totalW) / 2), 98, cw, ch, gap, 10.5, 255, 255, 255, 20);
+  const raw = Buffer.alloc(H * (1 + W * 4));
+  for (let y = 0; y < H; y++) {
+    raw[y * (1 + W * 4)] = 0;
+    rgba.copy(raw, y * (1 + W * 4) + 1, y * W * 4, (y + 1) * W * 4);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(W, 0); ihdr.writeUInt32BE(H, 4);
+  ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    otpPngChunk("IHDR", ihdr),
+    otpPngChunk("IDAT", zlib.deflateSync(raw, { level: 6 })),
+    otpPngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+async function tgSendPhotoBuffer(chatId, pngBuffer, caption, replyMarkup) {
+  if (!botToken) return { ok: false, description: "no_token" };
+  try {
+    const fd = new FormData();
+    fd.append("chat_id", String(chatId));
+    fd.append("caption", caption);
+    fd.append("parse_mode", "HTML");
+    if (replyMarkup) fd.append("reply_markup", JSON.stringify(replyMarkup));
+    fd.append("photo", new Blob([pngBuffer], { type: "image/png" }), "otp-code.png");
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendPhoto`, {
+      method: "POST",
+      body: fd,
+      signal: AbortSignal.timeout(20000),
+    });
+    const json = await res.json().catch(() => null);
+    if (res.ok && json && json.ok) return { ok: true, status: res.status };
+    return { ok: false, status: res.status, description: (json && json.description) || `HTTP ${res.status}` };
+  } catch (err) {
+    return { ok: false, status: 0, description: err && err.message ? err.message : "photo_error" };
+  }
+}
+
+async function processOtpRequest(docId, data) {
+  if (!botToken || activeOtpIds.has(docId)) return;
+  const chatId = String((data && data.chatId) || docId || "").trim();
+  const code = String((data && data.code) || "").trim();
+  if (!/^\d+$/.test(chatId) || !/^\d{3}$/.test(code)) return;
+
+  activeOtpIds.add(docId);
+  try {
+    const caption = [
+      `🛡 <b>Quick Safety Check</b>`,
+      ``,
+      `Type this code in the app to keep earning.`,
+    ].join("\n");
+    const replyMarkup = {
+      inline_keyboard: [[buildMiniAppButton("☁ Enter Code in App", "mining")]],
+    };
+
+    const pngBuf = generateOtpCardPng(code);
+    let res = await tgSendPhotoBuffer(chatId, pngBuf, caption, replyMarkup);
+
+    // Fallback to clean HTML text if photo upload ever fails
+    if (!res.ok) {
+      res = await tgCallDetailed("sendMessage", {
+        chat_id: chatId,
+        text: `☁️ <b>OTP CODE:  ${code.split("").join(" ")}</b>\n\n${caption}`,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: replyMarkup,
+      });
+    }
+
+    await setDoc(doc(db, "otp_requests", docId), {
+      status: res.ok ? "SENT" : "FAILED",
+      sentAtMs: Date.now(),
+      error: res.ok ? "" : String(res.description || "send_failed").slice(0, 80),
+    }, { merge: true }).catch(() => {});
+
+    if (res.ok) console.log(`🛡 OTP card image sent to ${chatId}`);
+    else console.warn(`⚠️ OTP failed for ${chatId}: ${res.description}`);
+  } catch (err) {
+    console.error("OTP send error:", err && err.message ? err.message : err);
+  } finally {
+    activeOtpIds.delete(docId);
+  }
+}
+
+function watchOtpRequests() {
+  if (typeof unsubOtp === "function") {
+    try { unsubOtp(); } catch (_) {}
+  }
+  unsubOtp = onSnapshot(
+    collection(db, "otp_requests"),
+    (snap) => {
+      snap.forEach((docItem) => {
+        const d = docItem.data() || {};
+        if (d.status === "PENDING" && !activeOtpIds.has(docItem.id)) {
+          processOtpRequest(docItem.id, d).catch(() => {});
+        }
+      });
+    },
+    (err) => {
+      console.error("❌ OTP snapshot error:", err.code || "", err.message);
+      setTimeout(watchOtpRequests, 5000);
+    }
+  );
+}
+
+// Backup check every 4s in case snapshot stalls
+setInterval(async () => {
+  if (!botToken) return;
+  try {
+    const snap = await getDocs(collection(db, "otp_requests"));
+    snap.forEach((docItem) => {
+      const d = docItem.data() || {};
+      if (d.status === "PENDING" && !activeOtpIds.has(docItem.id)) {
+        processOtpRequest(docItem.id, d).catch(() => {});
+      }
+    });
+  } catch (_) {}
+}, 4000);
+
 // ===== BOOTSTRAP =====
 (async () => {
   await loadInitialSettings();
@@ -665,5 +926,6 @@ setInterval(checkQueuedBroadcastsBackup, 5000);
   watchDevices();
   syncDevicesBackup().catch(() => {});
   watchBroadcasts();
+  watchOtpRequests();
   pollTelegramUpdates();
 })();
