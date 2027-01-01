@@ -831,10 +831,23 @@ async function tgSendPhotoBuffer(chatId, pngBuffer, caption, replyMarkup) {
       signal: AbortSignal.timeout(20000),
     });
     const json = await res.json().catch(() => null);
-    if (res.ok && json && json.ok) return { ok: true, status: res.status };
+    if (res.ok && json && json.ok) return { ok: true, status: res.status, messageId: json.result && json.result.message_id ? json.result.message_id : 0 };
     return { ok: false, status: res.status, description: (json && json.description) || `HTTP ${res.status}` };
   } catch (err) {
     return { ok: false, status: 0, description: err && err.message ? err.message : "photo_error" };
+  }
+}
+
+async function deleteTelegramOtpMessage(chatId, messageId) {
+  if (!botToken || !chatId || !messageId) return false;
+  try {
+    const res = await tgCallDetailed("deleteMessage", {
+      chat_id: String(chatId),
+      message_id: Number(messageId),
+    });
+    return Boolean(res && res.ok);
+  } catch (_) {
+    return false;
   }
 }
 
@@ -846,10 +859,17 @@ async function processOtpRequest(docId, data) {
 
   activeOtpIds.add(docId);
   try {
+    // Delete previous OTP card if user requested a new code / resend
+    const prevMsgId = Number((data && data.prevMessageId) || 0);
+    if (prevMsgId > 0) {
+      await deleteTelegramOtpMessage(chatId, prevMsgId);
+    }
+
     const caption = [
       `🛡 <b>Quick Safety Check</b>`,
       ``,
       `Type this code in the app to keep earning.`,
+      `<i>Auto-deletes in 10 minutes.</i>`,
     ].join("\n");
     const replyMarkup = {
       inline_keyboard: [[buildMiniAppButton("☁ Enter Code in App", "mining")]],
@@ -857,6 +877,7 @@ async function processOtpRequest(docId, data) {
 
     const pngBuf = generateOtpCardPng(code);
     let res = await tgSendPhotoBuffer(chatId, pngBuf, caption, replyMarkup);
+    let sentMsgId = Number((res && res.messageId) || 0);
 
     // Fallback to clean HTML text if photo upload ever fails
     if (!res.ok) {
@@ -867,15 +888,22 @@ async function processOtpRequest(docId, data) {
         disable_web_page_preview: true,
         reply_markup: replyMarkup,
       });
+      if (res.ok && res.result && res.result.message_id) {
+        sentMsgId = Number(res.result.message_id);
+      }
     }
 
+    const expiresAtMs = Number((data && data.expiresAtMs) || (Date.now() + 10 * 60 * 1000));
     await setDoc(doc(db, "otp_requests", docId), {
       status: res.ok ? "SENT" : "FAILED",
       sentAtMs: Date.now(),
+      expiresAtMs: expiresAtMs,
+      messageId: sentMsgId,
+      deleted: false,
       error: res.ok ? "" : String(res.description || "send_failed").slice(0, 80),
     }, { merge: true }).catch(() => {});
 
-    if (res.ok) console.log(`🛡 OTP card image sent to ${chatId}`);
+    if (res.ok) console.log(`🛡 OTP card image sent to ${chatId} (msgId ${sentMsgId})`);
     else console.warn(`⚠️ OTP failed for ${chatId}: ${res.description}`);
   } catch (err) {
     console.error("OTP send error:", err && err.message ? err.message : err);
@@ -883,6 +911,34 @@ async function processOtpRequest(docId, data) {
     activeOtpIds.delete(docId);
   }
 }
+
+// Auto-delete expired OTP messages from Telegram chat after 10 minutes
+async function cleanupExpiredOtpMessages() {
+  if (!botToken) return;
+  const now = Date.now();
+  try {
+    const snap = await getDocs(collection(db, "otp_requests"));
+    for (const docItem of snap.docs) {
+      const d = docItem.data() || {};
+      const exp = Number(d.expiresAtMs || 0);
+      const msgId = Number(d.messageId || 0);
+      const chatId = String(d.chatId || docItem.id || "").trim();
+      if (d.status === "SENT" && !d.deleted && exp > 0 && now >= exp) {
+        if (msgId > 0 && /^\d+$/.test(chatId)) {
+          await deleteTelegramOtpMessage(chatId, msgId);
+        }
+        await setDoc(doc(db, "otp_requests", docItem.id), {
+          status: "EXPIRED",
+          deleted: true,
+          deletedAtMs: now,
+        }, { merge: true }).catch(() => {});
+        console.log(`🗑 Auto-deleted expired OTP message for ${chatId} (msgId ${msgId})`);
+      }
+    }
+  } catch (_) {}
+}
+
+setInterval(cleanupExpiredOtpMessages, 10 * 1000);
 
 function watchOtpRequests() {
   if (typeof unsubOtp === "function") {
