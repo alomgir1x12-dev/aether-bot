@@ -4,6 +4,7 @@ const {
   getFirestore,
   doc,
   getDoc,
+  getDocs,
   setDoc,
   collection,
   onSnapshot,
@@ -30,6 +31,12 @@ const FIRESTORE_SETTINGS_REST_URL =
 const app = express();
 const startedAtMs = Date.now();
 let lastSuccessfulPollAtMs = Date.now();
+let lastDeviceSyncAtMs = Date.now();
+let remindersSentCount = 0;
+let broadcastsCompletedCount = 0;
+const activeBroadcastIds = new Set();
+let isCheckingReminders = false;
+const failedReminderUntil = new Map(); // lockKey -> timestamp
 
 app.get("/", (req, res) => {
   const pollAgoSec = Math.floor((Date.now() - lastSuccessfulPollAtMs) / 1000);
@@ -43,6 +50,10 @@ app.get("/health", (req, res) => {
     uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
     lastPollAgoSec: Math.floor((Date.now() - lastSuccessfulPollAtMs) / 1000),
     devicesCached: devicesCache.size,
+    lastDeviceSyncAgoSec: Math.floor((Date.now() - lastDeviceSyncAtMs) / 1000),
+    remindersSentCount,
+    broadcastsCompletedCount,
+    activeBroadcasts: activeBroadcastIds.size,
   });
 });
 
@@ -304,12 +315,18 @@ async function pollTelegramUpdates() {
   }
 }
 
-// ===== 3) REALTIME DEVICES CACHE + 2-SECOND MINING CLAIM REMINDER =====
+// ===== 3) REALTIME DEVICES CACHE + 60s BACKUP SYNC + 2-SECOND MINING CLAIM REMINDER =====
+let unsubDevices = null;
+
 function watchDevices() {
+  if (typeof unsubDevices === "function") {
+    try { unsubDevices(); } catch (_) {}
+  }
   const devicesCol = collection(db, "devices");
-  onSnapshot(
+  unsubDevices = onSnapshot(
     devicesCol,
     (snap) => {
+      lastDeviceSyncAtMs = Date.now();
       snap.docChanges().forEach((change) => {
         if (change.type === "removed") devicesCache.delete(change.doc.id);
         else devicesCache.set(change.doc.id, change.doc.data() || {});
@@ -317,66 +334,336 @@ function watchDevices() {
     },
     (err) => {
       console.error("❌ Devices snapshot error:", err.code || "", err.message);
+      // Auto re-attach listener after 5s if Firestore stream disconnects
+      setTimeout(watchDevices, 5000);
     }
   );
 }
 
-async function checkMiningReminders() {
-  if (!botToken) return;
-  const now = Date.now();
-  for (const [deviceId, devData] of devicesCache.entries()) {
-    const st = devData && devData.state;
-    if (!st) continue;
-    const sessionState = String(st.sessionState || "");
-    const sessionEnd = Number(st.sessionEnd || 0);
-    const alreadySentForEnd = Number(devData.claimReminderSentForEnd || 0);
-    if (
-      (sessionState === "RUNNING" || sessionState === "CLAIMABLE") &&
-      sessionEnd > 0 &&
-      now >= sessionEnd &&
-      alreadySentForEnd !== sessionEnd &&
-      !sendingReminderFor.has(`${deviceId}_${sessionEnd}`)
-    ) {
-      const targetChatId = String(devData.primaryChatId || st.primaryChatId || "").trim();
-      if (!targetChatId || !/^\d+$/.test(targetChatId)) continue;
-      const lockKey = `${deviceId}_${sessionEnd}`;
-      sendingReminderFor.add(lockKey);
-      try {
-        const reminderText = [
-          `🔔 <b>CLOUD MINERS — Reminder!</b>`,
-          ``,
-          `☁️ Your mining cycle is complete!`,
-          `Claim your <b>Cloud CREDIT</b> and start again to keep earning.`,
-        ].join("\n");
-        const sent = await tgCall("sendMessage", {
-          chat_id: targetChatId,
-          text: reminderText,
-          parse_mode: "HTML",
-          disable_web_page_preview: true,
-          reply_markup: {
-            inline_keyboard: [[buildMiniAppButton("Claim Cloud CREDIT Now", "mining")]],
-          },
-        });
-        if (sent && sent.ok) {
-          await setDoc(doc(db, "devices", deviceId), { claimReminderSentForEnd: sessionEnd }, { merge: true });
-          devData.claimReminderSentForEnd = sessionEnd;
-          console.log(`🔔 Claim reminder sent to ${targetChatId} (device ${deviceId})`);
-        }
-      } catch (err) {
-        console.error("Reminder send error:", err.message);
-      } finally {
-        sendingReminderFor.delete(lockKey);
-      }
+// Backup full refresh every 60s in case WebChannel silently stalls on Render
+async function syncDevicesBackup() {
+  try {
+    const snap = await getDocs(collection(db, "devices"));
+    lastDeviceSyncAtMs = Date.now();
+    const freshIds = new Set();
+    snap.forEach((d) => {
+      freshIds.add(d.id);
+      devicesCache.set(d.id, d.data() || {});
+    });
+    for (const oldId of devicesCache.keys()) {
+      if (!freshIds.has(oldId)) devicesCache.delete(oldId);
     }
+  } catch (err) {
+    console.warn("⚠️ Devices backup sync failed:", err && err.message ? err.message : "unknown");
   }
 }
 
+async function tgCallDetailed(method, payload) {
+  if (!botToken) return { ok: false, status: 0, description: "no_token" };
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000),
+    });
+    const json = await res.json().catch(() => null);
+    if (res.ok && json && json.ok) return { ok: true, status: res.status, result: json.result };
+    return { ok: false, status: res.status, description: (json && json.description) || `HTTP ${res.status}` };
+  } catch (err) {
+    return { ok: false, status: 0, description: err && err.message ? err.message : "network_error" };
+  }
+}
+
+async function sendReminderForDevice(deviceId, devData, sessionEnd, targetChatId) {
+  const lockKey = `${deviceId}_${sessionEnd}`;
+  sendingReminderFor.add(lockKey);
+  try {
+    const reminderText = [
+      `🔔 <b>CLOUD MINERS — Reminder!</b>`,
+      ``,
+      `☁️ Your mining cycle is complete!`,
+      `Claim your <b>Cloud CREDIT</b> and start again to keep earning.`,
+    ].join("\n");
+    const sent = await tgCallDetailed("sendMessage", {
+      chat_id: targetChatId,
+      text: reminderText,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+      reply_markup: {
+        inline_keyboard: [[buildMiniAppButton("Claim Cloud CREDIT Now", "mining")]],
+      },
+    });
+    if (sent.ok) {
+      devData.claimReminderSentForEnd = sessionEnd;
+      remindersSentCount++;
+      failedReminderUntil.delete(lockKey);
+      await setDoc(doc(db, "devices", deviceId), { claimReminderSentForEnd: sessionEnd }, { merge: true });
+      console.log(`🔔 Claim reminder sent to ${targetChatId} (device ${deviceId})`);
+    } else if (sent.status === 403 || /blocked|deactivated|chat not found/i.test(sent.description || "")) {
+      // User blocked bot / deleted chat — mark sent so we never spam retries
+      devData.claimReminderSentForEnd = sessionEnd;
+      await setDoc(doc(db, "devices", deviceId), { claimReminderSentForEnd: sessionEnd }, { merge: true }).catch(() => {});
+      console.warn(`⏭️ Skipped reminder for ${targetChatId}: ${sent.description}`);
+    } else {
+      // Temporary failure — retry after 5 minutes
+      failedReminderUntil.set(lockKey, Date.now() + 5 * 60 * 1000);
+      console.warn(`⚠️ Reminder retry later for ${targetChatId}: ${sent.description}`);
+    }
+  } catch (err) {
+    failedReminderUntil.set(lockKey, Date.now() + 5 * 60 * 1000);
+    console.error("Reminder send error:", err && err.message ? err.message : err);
+  } finally {
+    sendingReminderFor.delete(lockKey);
+  }
+}
+
+async function checkMiningReminders() {
+  if (!botToken || isCheckingReminders) return;
+  isCheckingReminders = true;
+  try {
+    const now = Date.now();
+    for (const [deviceId, devData] of devicesCache.entries()) {
+      const st = devData && devData.state;
+      if (!st) continue;
+      const sessionState = String(st.sessionState || "");
+      const sessionEnd = Number(st.sessionEnd || 0);
+      const alreadySentForEnd = Number(devData.claimReminderSentForEnd || st.claimReminderSentForEnd || 0);
+      const lockKey = `${deviceId}_${sessionEnd}`;
+
+      if (
+        (sessionState === "RUNNING" || sessionState === "CLAIMABLE") &&
+        sessionEnd > 0 &&
+        now >= sessionEnd &&
+        alreadySentForEnd !== sessionEnd &&
+        !sendingReminderFor.has(lockKey)
+      ) {
+        const retryAt = failedReminderUntil.get(lockKey) || 0;
+        if (now < retryAt) continue;
+
+        const targetChatId = String(
+          devData.primaryChatId ||
+          st.primaryChatId ||
+          devData.chatId ||
+          (Array.isArray(devData.chatIds) ? devData.chatIds[0] : "") ||
+          ""
+        ).trim();
+        if (!targetChatId || !/^\d+$/.test(targetChatId)) continue;
+
+        // Fire concurrently so one user's slow request never delays others
+        sendReminderForDevice(deviceId, devData, sessionEnd, targetChatId).catch(() => {});
+      }
+    }
+  } finally {
+    isCheckingReminders = false;
+  }
+}
+
+// Always check every 2 seconds for instant completion notifications
 setInterval(checkMiningReminders, 2000);
+// Full Firestore backup sync every 60 seconds so cache never goes stale
+setInterval(syncDevicesBackup, 60 * 1000);
+
+
+// ===== 4) REALTIME INSTANT BROADCAST WORKER (RENDER SERVER -> ALL USERS) =====
+let unsubBroadcasts = null;
+
+async function collectAllBroadcastRecipients() {
+  const map = new Map(); // chatId -> name
+  const [uSnap, dSnap] = await Promise.allSettled([
+    getDocs(collection(db, "users")),
+    getDocs(collection(db, "devices")),
+  ]);
+  if (uSnap.status === "fulfilled") {
+    uSnap.value.forEach((docItem) => {
+      const data = docItem.data() || {};
+      const cid = String(data.chatId || docItem.id || "").trim();
+      if (/^\d+$/.test(cid)) {
+        const name = String(data.name || data.username || (data.state && data.state.name) || "Operator").trim();
+        map.set(cid, name);
+      }
+    });
+  }
+  if (dSnap.status === "fulfilled") {
+    dSnap.value.forEach((docItem) => {
+      const data = docItem.data() || {};
+      const st = data.state || {};
+      const cids = [];
+      if (data.primaryChatId) cids.push(data.primaryChatId);
+      if (st.primaryChatId) cids.push(st.primaryChatId);
+      if (data.chatId) cids.push(data.chatId);
+      if (Array.isArray(data.chatIds)) cids.push(...data.chatIds);
+      cids.forEach((raw) => {
+        const cid = String(raw || "").trim();
+        if (/^\d+$/.test(cid) && !map.has(cid)) {
+          map.set(cid, String(data.name || st.name || "Operator").trim());
+        }
+      });
+    });
+  }
+  return Array.from(map.entries()).map(([chatId, name]) => ({ chatId, name }));
+}
+
+async function processBroadcastJob(jobId, jobData) {
+  if (!botToken || activeBroadcastIds.has(jobId)) return;
+  activeBroadcastIds.add(jobId);
+  const jobRef = doc(db, "broadcasts", jobId);
+
+  try {
+    const messageText = String((jobData && jobData.message) || "").trim();
+    if (!messageText) {
+      await setDoc(jobRef, { status: "FAILED", error: "Empty message", finishedAtMs: Date.now() }, { merge: true });
+      return;
+    }
+
+    const recipients = await collectAllBroadcastRecipients();
+    const totalUsers = recipients.length;
+
+    await setDoc(jobRef, {
+      status: "SENDING",
+      startedAtMs: Date.now(),
+      totalUsers,
+      sentCount: 0,
+      failedCount: 0,
+      sentUsers: [],
+      failedUsers: [],
+    }, { merge: true });
+
+    const btnText = String((jobData && jobData.buttonText) || "").trim();
+    const btnUrl = String((jobData && jobData.buttonUrl) || "").trim();
+    const useMiniApp = Boolean(jobData && jobData.useMiniAppButton);
+
+    let replyMarkup = undefined;
+    if (useMiniApp) {
+      replyMarkup = { inline_keyboard: [[buildMiniAppButton(btnText || "☁ Open Cloud Miners", "mining")]] };
+    } else if (btnText && /^https?:\/\//i.test(btnUrl)) {
+      replyMarkup = { inline_keyboard: [[{ text: btnText, url: btnUrl }]] };
+    }
+
+    let sentCount = 0;
+    let failedCount = 0;
+    const sentUsers = [];
+    const failedUsers = [];
+    const BATCH_SIZE = 20; // Safe concurrent speed (~20-25 msg/sec, under Telegram 30/sec limit)
+
+    for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
+      const batch = recipients.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (u) => {
+          const payload = {
+            chat_id: u.chatId,
+            text: messageText,
+            parse_mode: "HTML",
+            disable_web_page_preview: true,
+          };
+          if (replyMarkup) payload.reply_markup = replyMarkup;
+
+          let res = await tgCallDetailed("sendMessage", payload);
+          // Handle Telegram 429 rate limit automatically once
+          if (!res.ok && res.status === 429) {
+            await new Promise((r) => setTimeout(r, 1500));
+            res = await tgCallDetailed("sendMessage", payload);
+          }
+
+          if (res.ok) {
+            sentCount++;
+            if (sentUsers.length < 400) sentUsers.push({ chatId: u.chatId, name: u.name });
+          } else {
+            failedCount++;
+            if (failedUsers.length < 400) {
+              failedUsers.push({
+                chatId: u.chatId,
+                name: u.name,
+                reason: String(res.description || "Failed").slice(0, 60),
+              });
+            }
+          }
+        })
+      );
+
+      // Update live delivery progress in Firestore after each batch
+      await setDoc(jobRef, {
+        status: "SENDING",
+        totalUsers,
+        sentCount,
+        failedCount,
+        sentUsers,
+        failedUsers,
+        updatedAtMs: Date.now(),
+      }, { merge: true }).catch(() => {});
+
+      // Gentle pause between batches for Telegram rate limit stability
+      if (i + BATCH_SIZE < recipients.length) {
+        await new Promise((r) => setTimeout(r, 850));
+      }
+    }
+
+    await setDoc(jobRef, {
+      status: "COMPLETED",
+      totalUsers,
+      sentCount,
+      failedCount,
+      sentUsers,
+      failedUsers,
+      finishedAtMs: Date.now(),
+    }, { merge: true });
+    broadcastsCompletedCount++;
+    console.log(`📢 Broadcast ${jobId} COMPLETED: ${sentCount}/${totalUsers} sent, ${failedCount} failed.`);
+  } catch (err) {
+    console.error("Broadcast job error:", err && err.message ? err.message : err);
+    await setDoc(jobRef, {
+      status: "FAILED",
+      error: String(err && err.message ? err.message : "Error").slice(0, 120),
+      finishedAtMs: Date.now(),
+    }, { merge: true }).catch(() => {});
+  } finally {
+    activeBroadcastIds.delete(jobId);
+  }
+}
+
+function watchBroadcasts() {
+  if (typeof unsubBroadcasts === "function") {
+    try { unsubBroadcasts(); } catch (_) {}
+  }
+  unsubBroadcasts = onSnapshot(
+    collection(db, "broadcasts"),
+    (snap) => {
+      snap.forEach((docItem) => {
+        const d = docItem.data() || {};
+        if (d.status === "QUEUED" && !activeBroadcastIds.has(docItem.id)) {
+          processBroadcastJob(docItem.id, d).catch(() => {});
+        }
+      });
+    },
+    (err) => {
+      console.error("❌ Broadcast snapshot error:", err.code || "", err.message);
+      setTimeout(watchBroadcasts, 5000);
+    }
+  );
+}
+
+// Backup check every 5s in case snapshot drops
+async function checkQueuedBroadcastsBackup() {
+  if (!botToken) return;
+  try {
+    const snap = await getDocs(collection(db, "broadcasts"));
+    snap.forEach((docItem) => {
+      const d = docItem.data() || {};
+      if (d.status === "QUEUED" && !activeBroadcastIds.has(docItem.id)) {
+        processBroadcastJob(docItem.id, d).catch(() => {});
+      }
+    });
+  } catch (_) {}
+}
+
+setInterval(checkQueuedBroadcastsBackup, 5000);
 
 // ===== BOOTSTRAP =====
 (async () => {
   await loadInitialSettings();
   watchAdminSettings();
   watchDevices();
+  syncDevicesBackup().catch(() => {});
+  watchBroadcasts();
   pollTelegramUpdates();
 })();
