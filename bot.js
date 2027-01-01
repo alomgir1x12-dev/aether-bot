@@ -26,10 +26,24 @@ const db = getFirestore(fbApp);
 const FIRESTORE_SETTINGS_REST_URL =
   `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/config/settings`;
 
-// ===== EXPRESS WEB SERVER + 5 SECOND SELF-PING =====
+// ===== EXPRESS WEB SERVER + HEALTH ENDPOINT + KEEP-ALIVE =====
 const app = express();
+const startedAtMs = Date.now();
+let lastSuccessfulPollAtMs = Date.now();
+
 app.get("/", (req, res) => {
-  res.send(`Cloud Miners Bot is Online ✅ | Token Loaded: ${botToken ? "YES" : "NO"}`);
+  const pollAgoSec = Math.floor((Date.now() - lastSuccessfulPollAtMs) / 1000);
+  res.send(`Cloud Miners Bot is Online ✅ | Token: ${botToken ? "YES" : "NO"} | Last Poll: ${pollAgoSec}s ago`);
+});
+
+app.get("/health", (req, res) => {
+  res.json({
+    ok: true,
+    tokenLoaded: Boolean(botToken),
+    uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
+    lastPollAgoSec: Math.floor((Date.now() - lastSuccessfulPollAtMs) / 1000),
+    devicesCached: devicesCache.size,
+  });
 });
 
 const PORT = process.env.PORT || 3000;
@@ -37,18 +51,16 @@ app.listen(PORT, () => {
   console.log(`Web Server Live on Port ${PORT}`);
 });
 
-// Proti 5 second por por nijeke ping dibe
+// Gentle self-ping every 4 minutes (for real 24/7 uptime on Render Free, also add UptimeRobot / cron-job.org every 5 min)
 setInterval(() => {
   const host = process.env.RENDER_EXTERNAL_HOSTNAME;
   const url = process.env.RENDER_EXTERNAL_URL || (host ? `https://${host}` : null);
   if (url) {
-    fetch(url)
+    fetch(url, { signal: AbortSignal.timeout(10000) })
       .then(() => console.log("Ping OK - Bot Jagroto ✅"))
       .catch(() => console.log("Ping Fail"));
-  } else {
-    console.log("Ping - Bot Running...");
   }
-}, 5 * 1000);
+}, 4 * 60 * 1000);
 // ===== PING SES =====
 
 // ===== BOT STATE =====
@@ -84,6 +96,7 @@ async function tgCall(method, payload) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) return null;
     return await res.json();
@@ -186,7 +199,7 @@ function watchAdminSettings() {
     }
   );
   // Extra safety: re-check REST every 10s so token updates always arrive
-  setInterval(fetchSettingsViaRest, 10 * 1000);
+  setInterval(fetchSettingsViaRest, 5 * 60 * 1000);
 }
 
 // ===== 2) /START WELCOME MESSAGE HANDLER =====
@@ -257,13 +270,20 @@ async function pollTelegramUpdates() {
     const activeToken = botToken;
     if (pollingToken !== activeToken) {
       pollingToken = activeToken;
-      console.log("🚀 Telegram polling started!");
+      try {
+        await fetch(`https://api.telegram.org/bot${activeToken}/deleteWebhook?drop_pending_updates=false`, {
+          signal: AbortSignal.timeout(10000),
+        });
+      } catch (_) {}
+      console.log("🚀 Telegram polling started (webhook cleared)!");
     }
     try {
       const res = await fetch(
-        `https://api.telegram.org/bot${activeToken}/getUpdates?offset=${lastUpdateId + 1}&timeout=25&allowed_updates=${encodeURIComponent(JSON.stringify(["message"]))}`
+        `https://api.telegram.org/bot${activeToken}/getUpdates?offset=${lastUpdateId + 1}&timeout=25&allowed_updates=${encodeURIComponent(JSON.stringify(["message"]))}`,
+        { signal: AbortSignal.timeout(35000) }
       );
       if (res.ok) {
+        lastSuccessfulPollAtMs = Date.now();
         const data = await res.json();
         if (data && data.ok && Array.isArray(data.result)) {
           for (const upd of data.result) {
@@ -275,10 +295,11 @@ async function pollTelegramUpdates() {
       } else {
         const errTxt = await res.text();
         console.error(`❌ Telegram getUpdates error (${res.status}):`, errTxt.slice(0, 180));
-        await new Promise((r) => setTimeout(r, 1000));
+        await new Promise((r) => setTimeout(r, 2000));
       }
-    } catch (_) {
-      await new Promise((r) => setTimeout(r, 3000));
+    } catch (err) {
+      console.warn("⚠️ getUpdates timeout/retry:", err && err.name ? err.name : "network");
+      await new Promise((r) => setTimeout(r, 2000));
     }
   }
 }
