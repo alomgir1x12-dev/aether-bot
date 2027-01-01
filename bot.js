@@ -838,17 +838,48 @@ async function tgSendPhotoBuffer(chatId, pngBuffer, caption, replyMarkup) {
   }
 }
 
+const otpDeleteTimers = new Map(); // chatId -> { timer, messageId }
+
 async function deleteTelegramOtpMessage(chatId, messageId) {
-  if (!botToken || !chatId || !messageId) return false;
+  if (!botToken || !chatId || !messageId) return { ok: false, description: "missing_args" };
   try {
     const res = await tgCallDetailed("deleteMessage", {
       chat_id: String(chatId),
       message_id: Number(messageId),
     });
-    return Boolean(res && res.ok);
-  } catch (_) {
-    return false;
+    if (res && res.ok) {
+      console.log(`🗑 Deleted OTP message for ${chatId} (msgId ${messageId})`);
+      return { ok: true };
+    }
+    const desc = (res && res.description) || "unknown_error";
+    console.warn(`⚠️ OTP delete failed for ${chatId} (msgId ${messageId}): ${desc}`);
+    return { ok: false, description: desc };
+  } catch (err) {
+    const desc = err && err.message ? err.message : "delete_exception";
+    console.warn(`⚠️ OTP delete exception for ${chatId} (msgId ${messageId}): ${desc}`);
+    return { ok: false, description: desc };
   }
+}
+
+function scheduleOtpAutoDelete(docId, chatId, messageId, delayMs) {
+  const key = String(chatId);
+  const existing = otpDeleteTimers.get(key);
+  if (existing && existing.timer) {
+    clearTimeout(existing.timer);
+  }
+  const safeDelay = Math.max(1000, Number(delayMs) || (10 * 60 * 1000));
+  const timer = setTimeout(async () => {
+    otpDeleteTimers.delete(key);
+    const delRes = await deleteTelegramOtpMessage(chatId, messageId);
+    await setDoc(doc(db, "otp_requests", docId), {
+      status: "EXPIRED",
+      deleted: Boolean(delRes.ok || /message to delete not found/i.test(String(delRes.description || ""))),
+      deletedAtMs: Date.now(),
+      deleteError: delRes.ok ? "" : String(delRes.description || "").slice(0, 80),
+    }, { merge: true }).catch(() => {});
+  }, safeDelay);
+  otpDeleteTimers.set(key, { timer, messageId: Number(messageId) });
+  console.log(`⏳ Scheduled OTP auto-delete for ${chatId} (msgId ${messageId}) in ${Math.round(safeDelay / 1000)}s`);
 }
 
 async function processOtpRequest(docId, data) {
@@ -859,9 +890,17 @@ async function processOtpRequest(docId, data) {
 
   activeOtpIds.add(docId);
   try {
-    // Delete previous OTP card if user requested a new code / resend
+    // Delete previous OTP card if tracked in memory OR passed via Firestore prevMessageId
+    const prevTracked = otpDeleteTimers.get(chatId);
+    if (prevTracked) {
+      if (prevTracked.timer) clearTimeout(prevTracked.timer);
+      otpDeleteTimers.delete(chatId);
+      if (prevTracked.messageId > 0) {
+        await deleteTelegramOtpMessage(chatId, prevTracked.messageId);
+      }
+    }
     const prevMsgId = Number((data && data.prevMessageId) || 0);
-    if (prevMsgId > 0) {
+    if (prevMsgId > 0 && (!prevTracked || prevTracked.messageId !== prevMsgId)) {
       await deleteTelegramOtpMessage(chatId, prevMsgId);
     }
 
@@ -893,18 +932,28 @@ async function processOtpRequest(docId, data) {
       }
     }
 
-    const expiresAtMs = Number((data && data.expiresAtMs) || (Date.now() + 10 * 60 * 1000));
+    // Always use server clock so phone clock skew never breaks the 10-minute auto-delete
+    const sentAtMs = Date.now();
+    const OTP_TTL_MS = 10 * 60 * 1000;
+    const expiresAtMs = sentAtMs + OTP_TTL_MS;
+
     await setDoc(doc(db, "otp_requests", docId), {
       status: res.ok ? "SENT" : "FAILED",
-      sentAtMs: Date.now(),
+      sentAtMs: sentAtMs,
       expiresAtMs: expiresAtMs,
       messageId: sentMsgId,
       deleted: false,
       error: res.ok ? "" : String(res.description || "send_failed").slice(0, 80),
     }, { merge: true }).catch(() => {});
 
-    if (res.ok) console.log(`🛡 OTP card image sent to ${chatId} (msgId ${sentMsgId})`);
-    else console.warn(`⚠️ OTP failed for ${chatId}: ${res.description}`);
+    if (res.ok && sentMsgId > 0) {
+      console.log(`🛡 OTP card sent to ${chatId} (msgId ${sentMsgId})`);
+      scheduleOtpAutoDelete(docId, chatId, sentMsgId, OTP_TTL_MS);
+    } else if (res.ok) {
+      console.warn(`⚠️ OTP sent to ${chatId} but message_id missing — cannot auto-delete`);
+    } else {
+      console.warn(`⚠️ OTP failed for ${chatId}: ${res.description}`);
+    }
   } catch (err) {
     console.error("OTP send error:", err && err.message ? err.message : err);
   } finally {
@@ -912,7 +961,7 @@ async function processOtpRequest(docId, data) {
   }
 }
 
-// Auto-delete expired OTP messages from Telegram chat after 10 minutes
+// Persistent backup sweep every 10s (covers Render restarts)
 async function cleanupExpiredOtpMessages() {
   if (!botToken) return;
   const now = Date.now();
@@ -920,22 +969,28 @@ async function cleanupExpiredOtpMessages() {
     const snap = await getDocs(collection(db, "otp_requests"));
     for (const docItem of snap.docs) {
       const d = docItem.data() || {};
-      const exp = Number(d.expiresAtMs || 0);
+      const sentAt = Number(d.sentAtMs || d.createdAtMs || 0);
+      const exp = Number(d.expiresAtMs || (sentAt > 0 ? sentAt + 10 * 60 * 1000 : 0));
       const msgId = Number(d.messageId || 0);
       const chatId = String(d.chatId || docItem.id || "").trim();
       if (d.status === "SENT" && !d.deleted && exp > 0 && now >= exp) {
+        let delRes = { ok: false, description: "no_msg_id" };
         if (msgId > 0 && /^\d+$/.test(chatId)) {
-          await deleteTelegramOtpMessage(chatId, msgId);
+          delRes = await deleteTelegramOtpMessage(chatId, msgId);
         }
-        await setDoc(doc(db, "otp_requests", docItem.id), {
-          status: "EXPIRED",
-          deleted: true,
-          deletedAtMs: now,
-        }, { merge: true }).catch(() => {});
-        console.log(`🗑 Auto-deleted expired OTP message for ${chatId} (msgId ${msgId})`);
+        const alreadyGone = /message to delete not found/i.test(String(delRes.description || ""));
+        if (delRes.ok || alreadyGone || msgId <= 0) {
+          await setDoc(doc(db, "otp_requests", docItem.id), {
+            status: "EXPIRED",
+            deleted: true,
+            deletedAtMs: now,
+          }, { merge: true }).catch(() => {});
+        }
       }
     }
-  } catch (_) {}
+  } catch (err) {
+    console.warn("⚠️ OTP cleanup sweep error:", err && err.message ? err.message : err);
+  }
 }
 
 setInterval(cleanupExpiredOtpMessages, 10 * 1000);
