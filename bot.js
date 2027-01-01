@@ -872,7 +872,7 @@ async function processOtpRequest(docId, data) {
       `<i>Auto-deletes in 10 minutes.</i>`,
     ].join("\n");
     const replyMarkup = {
-      inline_keyboard: [[buildMiniAppButton("☁ Enter Code in App", "mining")]],
+      inline_keyboard: [[buildMiniAppButton("☁️ Enter Code & Verify", "verify")]],
     };
 
     const pngBuf = generateOtpCardPng(code);
