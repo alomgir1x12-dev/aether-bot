@@ -934,8 +934,10 @@ async function processOtpRequest(docId, data) {
       `🔑 Code: <code>${code.split("").join(" ")}</code>`,
       `<i>Auto-deletes in 10 minutes.</i>`,
     ].join("\n");
+    // Telegram forbids web_app inline buttons in channels (returns BUTTON_TYPE_INVALID),
+    // so channel posts must use a standard url button pointing back to the bot Mini App.
     const replyMarkup = {
-      inline_keyboard: [[buildMiniAppButton("☁️ Enter Code & Verify", "verify")]],
+      inline_keyboard: [[{ text: "☁️ Enter Code & Verify", url: "https://t.me/Cloud_Miners_bot?startapp=verify" }]],
     };
 
     const targetChatId = OTP_CHANNEL_ID;
