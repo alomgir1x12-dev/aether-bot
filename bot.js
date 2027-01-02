@@ -141,6 +141,9 @@ function buildMiniAppButton(text, startParam) {
 }
 
 // ===== 1) LOAD TOKEN FROM FIRESTORE (SDK + REST FALLBACK) =====
+let baseMiningYield = 70;
+let levelStepMultiplier = 0.3;
+
 function applySettingsData(data, source) {
   if (!data || typeof data !== "object") return;
   if (data.botToken) applyToken(data.botToken, source);
@@ -150,6 +153,19 @@ function applySettingsData(data, source) {
   if (data.payChannelUrl && String(data.payChannelUrl).trim()) {
     payChannelUrl = String(data.payChannelUrl).trim();
   }
+  if (data.baseMiningYield !== undefined && Number(data.baseMiningYield) > 0) {
+    baseMiningYield = Number(data.baseMiningYield);
+  }
+  if (data.levelStepMultiplier !== undefined && Number(data.levelStepMultiplier) >= 0) {
+    levelStepMultiplier = Number(data.levelStepMultiplier);
+  }
+}
+
+function computeUserMiningReward(st) {
+  const lvl = Math.max(1, Number((st && st.level) || 1));
+  const mult = Number((1 + (lvl - 1) * levelStepMultiplier).toFixed(2));
+  const amount = Number((baseMiningYield * mult).toFixed(2));
+  return { level: lvl, mult, amount, formatted: amount.toFixed(2) };
 }
 
 async function fetchSettingsViaRest() {
@@ -258,18 +274,23 @@ async function handleIncomingUpdate(update) {
       ``,
       `👇 Tap the button below to start mining!`,
     ].join("\n");
-    await tgCall("sendMessage", {
-      chat_id: chatId,
-      text: welcomeText,
-      parse_mode: "HTML",
-      disable_web_page_preview: true,
-      reply_markup: {
-        inline_keyboard: [
-          [buildMiniAppButton("☁ Start Cloud Mining", startParam)],
-          [{ text: "🌐 Community / Pay Channel", url: payChannelUrl }],
-        ],
-      },
-    });
+    const startMarkup = {
+      inline_keyboard: [
+        [buildMiniAppButton("☁ Start Cloud Mining", startParam)],
+        [{ text: "🌐 Community / Pay Channel", url: payChannelUrl }],
+      ],
+    };
+    const welcomePng = generateWelcomeShowcasePng();
+    let startRes = await tgSendPhotoBuffer(chatId, welcomePng, welcomeText, startMarkup, "cloud-miners-welcome.png");
+    if (!startRes || !startRes.ok) {
+      await tgCall("sendMessage", {
+        chat_id: chatId,
+        text: welcomeText,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: startMarkup,
+      });
+    }
   }
 }
 
@@ -380,21 +401,30 @@ async function sendReminderForDevice(deviceId, devData, sessionEnd, targetChatId
   const lockKey = `${deviceId}_${sessionEnd}`;
   sendingReminderFor.add(lockKey);
   try {
+    const rewardInfo = computeUserMiningReward(devData && devData.state);
     const reminderText = [
-      `🔔 <b>CLOUD MINERS — Reminder!</b>`,
+      `🔔 <b>CLOUD MINERS — Mining FULL (100%)!</b>`,
       ``,
-      `☁️ Your mining cycle is complete!`,
-      `Claim your <b>Cloud CREDIT</b> and start again to keep earning.`,
+      `✅ Your <b>2h 20m</b> mining cycle is complete!`,
+      `💰 Ready to Claim: <b>+${rewardInfo.formatted} CREDIT</b>`,
+      `⚡ Node Level: <b>LVL ${rewardInfo.level}</b> (${rewardInfo.mult.toFixed(2)}x boost)`,
+      ``,
+      `Claim now to auto-start your next cycle!`,
     ].join("\n");
-    const sent = await tgCallDetailed("sendMessage", {
-      chat_id: targetChatId,
-      text: reminderText,
-      parse_mode: "HTML",
-      disable_web_page_preview: true,
-      reply_markup: {
-        inline_keyboard: [[buildMiniAppButton("Claim Cloud CREDIT Now", "mining")]],
-      },
-    });
+    const remMarkup = {
+      inline_keyboard: [[buildMiniAppButton(`☁ Claim +${rewardInfo.formatted} CREDIT`, "mining")]],
+    };
+    const remPng = generateMiningFullPng(rewardInfo.formatted, rewardInfo.level);
+    let sent = await tgSendPhotoBuffer(targetChatId, remPng, reminderText, remMarkup, "mining-full.png");
+    if (!sent || !sent.ok) {
+      sent = await tgCallDetailed("sendMessage", {
+        chat_id: targetChatId,
+        text: reminderText,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: remMarkup,
+      });
+    }
     if (sent.ok) {
       devData.claimReminderSentForEnd = sessionEnd;
       remindersSentCount++;
@@ -464,6 +494,60 @@ async function checkMiningReminders() {
 setInterval(checkMiningReminders, 2000);
 // Full Firestore backup sync every 60 seconds so cache never goes stale
 setInterval(syncDevicesBackup, 60 * 1000);
+
+// Every 5 minutes: check for newly joined users and make sure every chatId is saved in users/{chatId}
+async function syncNewUsersEvery5Min() {
+  try {
+    const [devSnap, userSnap] = await Promise.all([
+      getDocs(collection(db, "devices")),
+      getDocs(collection(db, "users")),
+    ]);
+    const savedUserIds = new Set();
+    userSnap.forEach((docItem) => {
+      savedUserIds.add(String(docItem.id).trim());
+    });
+
+    const newUsers = [];
+    devSnap.forEach((docItem) => {
+      const d = docItem.data() || {};
+      const cid = String(d.chatId || "").trim();
+      if (!/^\d+$/.test(cid)) return;
+      if (!savedUserIds.has(cid)) {
+        savedUserIds.add(cid);
+        newUsers.push({
+          chatId: cid,
+          name: String(d.name || d.operatorName || "Miner").trim() || "Miner",
+          deviceId: String(docItem.id || ""),
+          lastSeenMs: Number(d.lastSeenMs || d.updatedAtMs || Date.now()),
+        });
+      }
+    });
+
+    if (newUsers.length > 0) {
+      const BATCH = 20;
+      for (let i = 0; i < newUsers.length; i += BATCH) {
+        const chunk = newUsers.slice(i, i + BATCH);
+        await Promise.all(
+          chunk.map((u) =>
+            setDoc(doc(db, "users", u.chatId), {
+              chatId: u.chatId,
+              name: u.name,
+              deviceId: u.deviceId,
+              lastSeenMs: u.lastSeenMs,
+              syncedAtMs: Date.now(),
+              syncedByBot: true,
+            }, { merge: true }).catch(() => {})
+          )
+        );
+      }
+      console.log(`🆕 5-min user sync: saved ${newUsers.length} new user(s) to Firestore`);
+    }
+  } catch (err) {
+    console.warn("⚠️ 5-min user sync failed:", err && err.message ? err.message : "unknown");
+  }
+}
+
+setInterval(syncNewUsersEvery5Min, 5 * 60 * 1000);
 
 
 // ===== 4) REALTIME INSTANT BROADCAST WORKER (RENDER SERVER -> ALL USERS) =====
@@ -545,7 +629,7 @@ async function processBroadcastJob(jobId, jobData) {
     let failedCount = 0;
     const sentUsers = [];
     const failedUsers = [];
-    const BATCH_SIZE = 20; // Safe concurrent speed (~20-25 msg/sec, under Telegram 30/sec limit)
+    const BATCH_SIZE = 25; // Fast concurrent speed (under Telegram ~30 msg/sec global limit)
 
     for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
       const batch = recipients.slice(i, i + BATCH_SIZE);
@@ -582,8 +666,8 @@ async function processBroadcastJob(jobId, jobData) {
         })
       );
 
-      // Update live delivery progress in Firestore after each batch
-      await setDoc(jobRef, {
+      // Update live delivery progress in background so it never stalls the next batch
+      setDoc(jobRef, {
         status: "SENDING",
         totalUsers,
         sentCount,
@@ -593,9 +677,9 @@ async function processBroadcastJob(jobId, jobData) {
         updatedAtMs: Date.now(),
       }, { merge: true }).catch(() => {});
 
-      // Gentle pause between batches for Telegram rate limit stability
+      // Minimal pause between batches for fast delivery within Telegram rate limits
       if (i + BATCH_SIZE < recipients.length) {
-        await new Promise((r) => setTimeout(r, 850));
+        await new Promise((r) => setTimeout(r, 600));
       }
     }
 
@@ -709,7 +793,10 @@ function otpDistToSeg(px, py, x1, y1, x2, y2) {
   const t = c1 / c2;
   return Math.hypot(px - (x1 + t * vx), py - (y1 + t * vy));
 }
+const otpPngCache = new Map();
 function generateOtpCardPng(codeStr) {
+  const cacheKey = String(codeStr || "");
+  if (otpPngCache.has(cacheKey)) return otpPngCache.get(cacheKey);
   const W = 640, H = 280;
   const rgba = Buffer.alloc(W * H * 4);
   const radius = 28;
@@ -808,15 +895,18 @@ function generateOtpCardPng(codeStr) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(W, 0); ihdr.writeUInt32BE(H, 4);
   ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-  return Buffer.concat([
+  const pngBuf = Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     otpPngChunk("IHDR", ihdr),
-    otpPngChunk("IDAT", zlib.deflateSync(raw, { level: 6 })),
+    otpPngChunk("IDAT", zlib.deflateSync(raw, { level: 1 })),
     otpPngChunk("IEND", Buffer.alloc(0)),
   ]);
+  if (otpPngCache.size > 150) otpPngCache.clear();
+  otpPngCache.set(cacheKey, pngBuf);
+  return pngBuf;
 }
 
-async function tgSendPhotoBuffer(chatId, pngBuffer, caption, replyMarkup) {
+async function tgSendPhotoBuffer(chatId, pngBuffer, caption, replyMarkup, fileName = "otp-code.png") {
   if (!botToken) return { ok: false, description: "no_token" };
   try {
     const fd = new FormData();
@@ -824,7 +914,7 @@ async function tgSendPhotoBuffer(chatId, pngBuffer, caption, replyMarkup) {
     fd.append("caption", caption);
     fd.append("parse_mode", "HTML");
     if (replyMarkup) fd.append("reply_markup", JSON.stringify(replyMarkup));
-    fd.append("photo", new Blob([pngBuffer], { type: "image/png" }), "otp-code.png");
+    fd.append("photo", new Blob([pngBuffer], { type: "image/png" }), fileName);
     const res = await fetch(`https://api.telegram.org/bot${botToken}/sendPhoto`, {
       method: "POST",
       body: fd,
@@ -1049,9 +1139,11 @@ function watchOtpRequests() {
   );
 }
 
-// Fast backup check every 1.5s in case snapshot stalls
+// Ultra-fast backup check every 800ms (non-overlapping) in case snapshot stalls
+let otpBackupPollBusy = false;
 setInterval(async () => {
-  if (!botToken) return;
+  if (!botToken || otpBackupPollBusy) return;
+  otpBackupPollBusy = true;
   try {
     const snap = await getDocs(collection(db, "otp_requests"));
     snap.forEach((docItem) => {
@@ -1060,8 +1152,10 @@ setInterval(async () => {
         processOtpRequest(docItem.id, d).catch(() => {});
       }
     });
-  } catch (_) {}
-}, 1500);
+  } catch (_) {} finally {
+    otpBackupPollBusy = false;
+  }
+}, 800);
 
 // ===== BOOTSTRAP =====
 (async () => {
@@ -1069,7 +1163,251 @@ setInterval(async () => {
   watchAdminSettings();
   watchDevices();
   syncDevicesBackup().catch(() => {});
+  syncNewUsersEvery5Min().catch(() => {});
   watchBroadcasts();
   watchOtpRequests();
   pollTelegramUpdates();
 })();
+
+// ===== SLEEK 16:9 APP UI PNG GENERATORS (PURE NODE, ZERO DEPENDENCIES, CACHED) =====
+const CM_UI_FONT = {
+  "0": [[0,0,1,0],[1,0,1,1],[1,1,0,1],[0,1,0,0]],
+  "1": [[0.55,0,0.55,1]],
+  "2": [[0,0,1,0],[1,0,1,0.5],[1,0.5,0,0.5],[0,0.5,0,1],[0,1,1,1]],
+  "3": [[0,0,1,0],[1,0,1,1],[0.1,0.5,1,0.5],[0,1,1,1]],
+  "4": [[0,0,0,0.5],[0,0.5,1,0.5],[1,0,1,1]],
+  "5": [[1,0,0,0],[0,0,0,0.5],[0,0.5,1,0.5],[1,0.5,1,1],[1,1,0,1]],
+  "6": [[1,0,0,0],[0,0,0,1],[0,1,1,1],[1,1,1,0.5],[1,0.5,0,0.5]],
+  "7": [[0,0,1,0],[1,0,0.35,1]],
+  "8": [[0,0,1,0],[1,0,1,1],[1,1,0,1],[0,1,0,0],[0,0.5,1,0.5]],
+  "9": [[1,1,1,0],[1,0,0,0],[0,0,0,0.5],[0,0.5,1,0.5],[1,1,0,1]],
+  "A": [[0,1,0.5,0],[0.5,0,1,1],[0.18,0.62,0.82,0.62]],
+  "B": [[0,0,0,1],[0,0,0.8,0],[0.8,0,0.9,0.25],[0.9,0.25,0.8,0.5],[0,0.5,0.85,0.5],[0.85,0.5,1,0.75],[1,0.75,0.85,1],[0.85,1,0,1]],
+  "C": [[1,0,0.15,0],[0.15,0,0,0.2],[0,0.2,0,0.8],[0,0.8,0.15,1],[0.15,1,1,1]],
+  "D": [[0,0,0,1],[0,0,0.65,0],[0.65,0,1,0.3],[1,0.3,1,0.7],[1,0.7,0.65,1],[0.65,1,0,1]],
+  "E": [[1,0,0,0],[0,0,0,1],[0,1,1,1],[0,0.5,0.8,0.5]],
+  "F": [[1,0,0,0],[0,0,0,1],[0,0.5,0.8,0.5]],
+  "G": [[1,0,0,0],[0,0,0,1],[0,1,1,1],[1,1,1,0.55],[1,0.55,0.55,0.55]],
+  "H": [[0,0,0,1],[1,0,1,1],[0,0.5,1,0.5]],
+  "I": [[0.2,0,0.8,0],[0.5,0,0.5,1],[0.2,1,0.8,1]],
+  "K": [[0,0,0,1],[1,0,0.1,0.52],[0.1,0.52,1,1]],
+  "L": [[0,0,0,1],[0,1,1,1]],
+  "M": [[0,1,0,0],[0,0,0.5,0.55],[0.5,0.55,1,0],[1,0,1,1]],
+  "N": [[0,1,0,0],[0,0,1,1],[1,1,1,0]],
+  "O": [[0,0,1,0],[1,0,1,1],[1,1,0,1],[0,1,0,0]],
+  "P": [[0,1,0,0],[0,0,0.9,0],[0.9,0,1,0.25],[1,0.25,0.9,0.5],[0.9,0.5,0,0.5]],
+  "R": [[0,1,0,0],[0,0,0.9,0],[0.9,0,1,0.25],[1,0.25,0.9,0.5],[0.9,0.5,0,0.5],[0.45,0.5,1,1]],
+  "S": [[1,0,0,0],[0,0,0,0.5],[0,0.5,1,0.5],[1,0.5,1,1],[1,1,0,1]],
+  "T": [[0,0,1,0],[0.5,0,0.5,1]],
+  "U": [[0,0,0,0.85],[0,0.85,0.2,1],[0.2,1,0.8,1],[0.8,1,1,0.85],[1,0.85,1,0]],
+  "V": [[0,0,0.5,1],[0.5,1,1,0]],
+  "W": [[0,0,0.2,1],[0.2,1,0.5,0.45],[0.5,0.45,0.8,1],[0.8,1,1,0]],
+  "Y": [[0,0,0.5,0.5],[1,0,0.5,0.5],[0.5,0.5,0.5,1]],
+  "+": [[0.5,0.2,0.5,0.8],[0.15,0.5,0.85,0.5]],
+  "-": [[0.15,0.5,0.85,0.5]],
+  ".": [[0.48,0.92,0.52,0.96]],
+  ":": [[0.5,0.25,0.5,0.3],[0.5,0.72,0.5,0.77]],
+  "%": [[0,1,1,0],[0.1,0.1,0.25,0.25],[0.75,0.75,0.9,0.9]],
+  " ": [],
+};
+
+function createCanvasRGBA(W, H) {
+  const rgba = Buffer.alloc(W * H * 4);
+  const blend = (x, y, r, g, b, a) => {
+    if (x < 0 || x >= W || y < 0 || y >= H || a <= 0) return;
+    const i = (y * W + x) * 4;
+    const ia = 1 - a;
+    rgba[i] = Math.round(rgba[i] * ia + r * a);
+    rgba[i + 1] = Math.round(rgba[i + 1] * ia + g * a);
+    rgba[i + 2] = Math.round(rgba[i + 2] * ia + b * a);
+    rgba[i + 3] = 255;
+  };
+  const roundRect = (x0, y0, w, h, rad, r, g, b, a) => {
+    const x1 = x0 + w, y1 = y0 + h;
+    const sx = Math.max(0, Math.floor(x0)), ex = Math.min(W - 1, Math.ceil(x1));
+    const sy = Math.max(0, Math.floor(y0)), ey = Math.min(H - 1, Math.ceil(y1));
+    for (let y = sy; y <= ey; y++) {
+      for (let x = sx; x <= ex; x++) {
+        const cx = Math.max(x0 + rad, Math.min(x1 - rad, x));
+        const cy = Math.max(y0 + rad, Math.min(y1 - rad, y));
+        const d = Math.hypot(x - cx, y - cy);
+        if (d <= rad) blend(x, y, r, g, b, a);
+        else if (d < rad + 1.1) blend(x, y, r, g, b, a * (rad + 1.1 - d) / 1.1);
+      }
+    }
+  };
+  const roundRectStroke = (x0, y0, w, h, rad, thickness, r, g, b, a) => {
+    const x1 = x0 + w, y1 = y0 + h;
+    const sx = Math.max(0, Math.floor(x0 - thickness - 1)), ex = Math.min(W - 1, Math.ceil(x1 + thickness + 1));
+    const sy = Math.max(0, Math.floor(y0 - thickness - 1)), ey = Math.min(H - 1, Math.ceil(y1 + thickness + 1));
+    for (let y = sy; y <= ey; y++) {
+      for (let x = sx; x <= ex; x++) {
+        const cx = Math.max(x0 + rad, Math.min(x1 - rad, x));
+        const cy = Math.max(y0 + rad, Math.min(y1 - rad, y));
+        const d = Math.abs(Math.hypot(x - cx, y - cy) - rad);
+        if (d <= thickness) blend(x, y, r, g, b, a);
+        else if (d < thickness + 1) blend(x, y, r, g, b, a * (thickness + 1 - d));
+      }
+    }
+  };
+  const drawText = (str, startX, startY, cw, ch, gap, thick, r, g, b, glow = 0) => {
+    const up = String(str || "").toUpperCase();
+    for (let ci = 0; ci < up.length; ci++) {
+      const segs = CM_UI_FONT[up[ci]] || [];
+      if (!segs.length) continue;
+      const ox = startX + ci * (cw + gap);
+      const pad = Math.ceil(thick + glow + 2);
+      const sx = Math.max(0, Math.floor(ox - pad)), ex = Math.min(W - 1, Math.ceil(ox + cw + pad));
+      const sy = Math.max(0, Math.floor(startY - pad)), ey = Math.min(H - 1, Math.ceil(startY + ch + pad));
+      for (let y = sy; y <= ey; y++) {
+        for (let x = sx; x <= ex; x++) {
+          let best = 1e9;
+          for (const [ax, ay, bx, by] of segs) {
+            const x1 = ox + ax * cw, y1 = startY + ay * ch;
+            const x2 = ox + bx * cw, y2 = startY + by * ch;
+            const dx = x2 - x1, dy = y2 - y1, l2 = dx * dx + dy * dy;
+            const t = l2 === 0 ? 0 : Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / l2));
+            const dist = Math.hypot(x - (x1 + t * dx), y - (y1 + t * dy));
+            if (dist < best) best = dist;
+          }
+          if (best <= thick) {
+            const aa = best > thick - 1 ? thick - best : 1;
+            blend(x, y, r, g, b, aa);
+          } else if (glow > 0 && best <= thick + glow) {
+            const ga = Math.pow(1 - (best - thick) / glow, 2) * 0.35;
+            blend(x, y, r, g, b, ga);
+          }
+        }
+      }
+    }
+  };
+  const encodePng = () => {
+    const raw = Buffer.alloc(H * (1 + W * 4));
+    for (let y = 0; y < H; y++) {
+      raw[y * (1 + W * 4)] = 0;
+      rgba.copy(raw, y * (1 + W * 4) + 1, y * W * 4, (y + 1) * W * 4);
+    }
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(W, 0); ihdr.writeUInt32BE(H, 4);
+    ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    return Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      otpPngChunk("IHDR", ihdr),
+      otpPngChunk("IDAT", zlib.deflateSync(raw, { level: 1 })),
+      otpPngChunk("IEND", Buffer.alloc(0)),
+    ]);
+  };
+  return { rgba, blend, roundRect, roundRectStroke, drawText, encodePng };
+}
+
+let welcomeShowcasePngCache = null;
+function generateWelcomeShowcasePng() {
+  if (welcomeShowcasePngCache) return welcomeShowcasePngCache;
+  const W = 640, H = 360;
+  const cv = createCanvasRGBA(W, H);
+  // Atmospheric sky gradient background
+  for (let y = 0; y < H; y++) {
+    const t = y / (H - 1);
+    for (let x = 0; x < W; x++) {
+      const gx = x / (W - 1);
+      const glow = Math.max(0, 1 - Math.hypot((gx - 0.5) * 1.4, (t - 0.28) * 1.8));
+      const i = (y * W + x) * 4;
+      cv.rgba[i] = Math.min(255, Math.round(7 + 16 * t + 32 * glow * glow));
+      cv.rgba[i + 1] = Math.min(255, Math.round(22 + 52 * t + 95 * glow * glow));
+      cv.rgba[i + 2] = Math.min(255, Math.round(48 + 86 * t + 130 * glow * glow));
+      cv.rgba[i + 3] = 255;
+    }
+  }
+  // Outer video-frame glass shell
+  cv.roundRect(18, 16, W - 36, H - 32, 22, 8, 22, 44, 0.72);
+  cv.roundRectStroke(18, 16, W - 36, H - 32, 22, 1.3, 125, 211, 252, 0.5);
+
+  // Header bar
+  cv.drawText("CLOUD MINERS", 42, 38, 16, 22, 6, 2.3, 255, 255, 255, 5);
+  cv.roundRect(496, 36, 102, 26, 13, 16, 185, 129, 0.24);
+  cv.roundRectStroke(496, 36, 102, 26, 13, 1, 52, 211, 153, 0.7);
+  cv.drawText("LIVE APP", 514, 43, 7, 11, 3, 1.3, 167, 243, 208, 0);
+
+  // 2x2 Feature showcase UI cards
+  const cards = [
+    { x: 40, y: 82, title: "MINING", val: "2H 20M", col: [56, 189, 248], fill: 1.0 },
+    { x: 332, y: 82, title: "DAILY CLAIM", val: "FREE", col: [52, 211, 153], fill: 0.9 },
+    { x: 40, y: 190, title: "REFERRALS", val: "100 CR", col: [251, 191, 36], fill: 0.85 },
+    { x: 332, y: 190, title: "WITHDRAW", val: "USDT", col: [56, 189, 248], fill: 0.78 },
+  ];
+  for (const c of cards) {
+    cv.roundRect(c.x, c.y, 268, 92, 16, 15, 34, 62, 0.78);
+    cv.roundRectStroke(c.x, c.y, 268, 92, 16, 1, c.col[0], c.col[1], c.col[2], 0.45);
+    cv.drawText(c.title, c.x + 20, c.y + 18, 9, 13, 3.5, 1.4, 186, 230, 253, 0);
+    cv.drawText(c.val, c.x + 20, c.y + 42, 16, 24, 5, 2.2, 255, 255, 255, 4);
+    // Mini bar inside each card
+    cv.roundRect(c.x + 20, c.y + 74, 228, 7, 3.5, 255, 255, 255, 0.14);
+    cv.roundRect(c.x + 20, c.y + 74, Math.round(228 * c.fill), 7, 3.5, c.col[0], c.col[1], c.col[2], 0.95);
+  }
+
+  // Video-style bottom scrubber bar
+  cv.roundRect(40, 306, 560, 8, 4, 255, 255, 255, 0.16);
+  cv.roundRect(40, 306, 405, 8, 4, 56, 189, 248, 0.95);
+  cv.roundRect(438, 301, 18, 18, 9, 255, 255, 255, 0.95);
+  cv.drawText("MINING - TASKS - BONUS - PAYOUT", 40, 322, 6, 9, 2.5, 1.0, 186, 230, 253, 0);
+
+  welcomeShowcasePngCache = cv.encodePng();
+  return welcomeShowcasePngCache;
+}
+
+const miningFullPngCache = new Map();
+function generateMiningFullPng(amountStr, levelNum) {
+  const key = `${amountStr}_L${levelNum}`;
+  if (miningFullPngCache.has(key)) return miningFullPngCache.get(key);
+  const W = 640, H = 360;
+  const cv = createCanvasRGBA(W, H);
+  // Atmospheric midnight-to-emerald glow background
+  for (let y = 0; y < H; y++) {
+    const t = y / (H - 1);
+    for (let x = 0; x < W; x++) {
+      const gx = x / (W - 1);
+      const glow = Math.max(0, 1 - Math.hypot((gx - 0.5) * 1.35, (t - 0.45) * 1.65));
+      const i = (y * W + x) * 4;
+      cv.rgba[i] = Math.min(255, Math.round(6 + 10 * t + 14 * glow * glow));
+      cv.rgba[i + 1] = Math.min(255, Math.round(28 + 56 * t + 110 * glow * glow));
+      cv.rgba[i + 2] = Math.min(255, Math.round(42 + 64 * t + 95 * glow * glow));
+      cv.rgba[i + 3] = 255;
+    }
+  }
+  // Glass outer frame
+  cv.roundRect(22, 20, W - 44, H - 40, 24, 9, 26, 44, 0.78);
+  cv.roundRectStroke(22, 20, W - 44, H - 40, 24, 1.5, 52, 211, 153, 0.65);
+
+  // Header
+  cv.drawText("CLOUD MINERS", 46, 42, 14, 20, 5, 2.1, 226, 242, 255, 4);
+  cv.roundRect(458, 38, 136, 28, 14, 16, 185, 129, 0.28);
+  cv.roundRectStroke(458, 38, 136, 28, 14, 1.1, 52, 211, 153, 0.85);
+  cv.drawText("100% FULL", 476, 46, 8, 12, 3, 1.4, 167, 243, 208, 0);
+
+  // Center reward readout
+  const amtText = `+${amountStr}`;
+  const cw = amtText.length > 7 ? 32 : 38;
+  const ch = 64;
+  const gap = 8;
+  const totalW = amtText.length * cw + (amtText.length - 1) * gap;
+  cv.drawText(amtText, Math.round((W - totalW) / 2), 112, cw, ch, gap, 4.8, 255, 255, 255, 12);
+  const subTxt = `CREDIT  -  LVL ${levelNum}`;
+  const scw = 10, sg = 4;
+  const sw = subTxt.length * scw + (subTxt.length - 1) * sg;
+  cv.drawText(subTxt, Math.round((W - sw) / 2), 192, scw, 15, sg, 1.6, 167, 243, 208, 0);
+
+  // Full 100% glowing progress bar
+  cv.roundRect(62, 232, 516, 24, 12, 255, 255, 255, 0.14);
+  cv.roundRect(62, 232, 516, 24, 12, 16, 185, 129, 0.95);
+  cv.roundRectStroke(62, 232, 516, 24, 12, 1.2, 167, 243, 208, 0.85);
+
+  // Action pill
+  cv.roundRect(190, 276, 260, 42, 21, 56, 189, 248, 0.22);
+  cv.roundRectStroke(190, 276, 260, 42, 21, 1.3, 125, 211, 252, 0.8);
+  cv.drawText("READY TO CLAIM", 218, 290, 10, 14, 4, 1.6, 224, 242, 254, 0);
+
+  const buf = cv.encodePng();
+  if (miningFullPngCache.size > 50) miningFullPngCache.clear();
+  miningFullPngCache.set(key, buf);
+  return buf;
+}
