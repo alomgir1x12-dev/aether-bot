@@ -838,31 +838,47 @@ async function tgSendPhotoBuffer(chatId, pngBuffer, caption, replyMarkup) {
   }
 }
 
-const otpDeleteTimers = new Map(); // chatId -> { timer, messageId }
+const OTP_CHANNEL_ID = "-1003988487923";
+const OTP_CHANNEL_USERNAME = "Cloud_Miners_verify";
 
-async function deleteTelegramOtpMessage(chatId, messageId) {
-  if (!botToken || !chatId || !messageId) return { ok: false, description: "missing_args" };
+function buildOtpChannelPostUrl(messageId) {
+  const mid = Number(messageId || 0);
+  if (mid > 0) return `https://t.me/${OTP_CHANNEL_USERNAME}/${mid}`;
+  return `https://t.me/${OTP_CHANNEL_USERNAME}`;
+}
+
+function escapeOtpHtml(text) {
+  return String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+const otpDeleteTimers = new Map(); // docId -> { timer, messageId, targetChatId }
+
+async function deleteTelegramOtpMessage(targetChatId, messageId) {
+  if (!botToken || !targetChatId || !messageId) return { ok: false, description: "missing_args" };
   try {
     const res = await tgCallDetailed("deleteMessage", {
-      chat_id: String(chatId),
+      chat_id: String(targetChatId),
       message_id: Number(messageId),
     });
     if (res && res.ok) {
-      console.log(`🗑 Deleted OTP message for ${chatId} (msgId ${messageId})`);
+      console.log(`🗑 Deleted OTP message from ${targetChatId} (msgId ${messageId})`);
       return { ok: true };
     }
     const desc = (res && res.description) || "unknown_error";
-    console.warn(`⚠️ OTP delete failed for ${chatId} (msgId ${messageId}): ${desc}`);
+    console.warn(`⚠️ OTP delete failed for ${targetChatId} (msgId ${messageId}): ${desc}`);
     return { ok: false, description: desc };
   } catch (err) {
     const desc = err && err.message ? err.message : "delete_exception";
-    console.warn(`⚠️ OTP delete exception for ${chatId} (msgId ${messageId}): ${desc}`);
+    console.warn(`⚠️ OTP delete exception for ${targetChatId} (msgId ${messageId}): ${desc}`);
     return { ok: false, description: desc };
   }
 }
 
-function scheduleOtpAutoDelete(docId, chatId, messageId, delayMs) {
-  const key = String(chatId);
+function scheduleOtpAutoDelete(docId, targetChatId, messageId, delayMs) {
+  const key = String(docId);
   const existing = otpDeleteTimers.get(key);
   if (existing && existing.timer) {
     clearTimeout(existing.timer);
@@ -870,7 +886,7 @@ function scheduleOtpAutoDelete(docId, chatId, messageId, delayMs) {
   const safeDelay = Math.max(1000, Number(delayMs) || (10 * 60 * 1000));
   const timer = setTimeout(async () => {
     otpDeleteTimers.delete(key);
-    const delRes = await deleteTelegramOtpMessage(chatId, messageId);
+    const delRes = await deleteTelegramOtpMessage(targetChatId, messageId);
     await setDoc(doc(db, "otp_requests", docId), {
       status: "EXPIRED",
       deleted: Boolean(delRes.ok || /message to delete not found/i.test(String(delRes.description || ""))),
@@ -878,8 +894,8 @@ function scheduleOtpAutoDelete(docId, chatId, messageId, delayMs) {
       deleteError: delRes.ok ? "" : String(delRes.description || "").slice(0, 80),
     }, { merge: true }).catch(() => {});
   }, safeDelay);
-  otpDeleteTimers.set(key, { timer, messageId: Number(messageId) });
-  console.log(`⏳ Scheduled OTP auto-delete for ${chatId} (msgId ${messageId}) in ${Math.round(safeDelay / 1000)}s`);
+  otpDeleteTimers.set(key, { timer, messageId: Number(messageId), targetChatId: String(targetChatId) });
+  console.log(`⏳ Scheduled OTP auto-delete from ${targetChatId} (msgId ${messageId}) in ${Math.round(safeDelay / 1000)}s`);
 }
 
 async function processOtpRequest(docId, data) {
@@ -891,37 +907,46 @@ async function processOtpRequest(docId, data) {
   activeOtpIds.add(docId);
   try {
     // Delete previous OTP card if tracked in memory OR passed via Firestore prevMessageId
-    const prevTracked = otpDeleteTimers.get(chatId);
+    const prevTracked = otpDeleteTimers.get(String(docId));
     if (prevTracked) {
       if (prevTracked.timer) clearTimeout(prevTracked.timer);
-      otpDeleteTimers.delete(chatId);
+      otpDeleteTimers.delete(String(docId));
       if (prevTracked.messageId > 0) {
-        await deleteTelegramOtpMessage(chatId, prevTracked.messageId);
+        await deleteTelegramOtpMessage(prevTracked.targetChatId || OTP_CHANNEL_ID, prevTracked.messageId);
       }
     }
     const prevMsgId = Number((data && data.prevMessageId) || 0);
+    const prevTargetChatId = String((data && data.prevTargetChatId) || OTP_CHANNEL_ID).trim();
     if (prevMsgId > 0 && (!prevTracked || prevTracked.messageId !== prevMsgId)) {
-      await deleteTelegramOtpMessage(chatId, prevMsgId);
+      await deleteTelegramOtpMessage(prevTargetChatId, prevMsgId);
     }
+
+    const ownerName = escapeOtpHtml(String((data && data.name) || "Miner").trim() || "Miner");
+    const rawUsername = String((data && data.username) || "").replace(/^@+/, "").trim();
+    const ownerLine = rawUsername
+      ? `👤 <b>${ownerName}</b> (@${escapeOtpHtml(rawUsername)})`
+      : `👤 <b>${ownerName}</b>`;
 
     const caption = [
       `🛡 <b>Quick Safety Check</b>`,
+      ownerLine,
       ``,
-      `Type this code in the app to keep earning.`,
+      `🔑 Code: <code>${code.split("").join(" ")}</code>`,
       `<i>Auto-deletes in 10 minutes.</i>`,
     ].join("\n");
     const replyMarkup = {
       inline_keyboard: [[buildMiniAppButton("☁️ Enter Code & Verify", "verify")]],
     };
 
+    const targetChatId = OTP_CHANNEL_ID;
     const pngBuf = generateOtpCardPng(code);
-    let res = await tgSendPhotoBuffer(chatId, pngBuf, caption, replyMarkup);
+    let res = await tgSendPhotoBuffer(targetChatId, pngBuf, caption, replyMarkup);
     let sentMsgId = Number((res && res.messageId) || 0);
 
-    // Fallback to clean HTML text if photo upload ever fails
+    // Fallback to clean HTML text in channel if photo upload ever fails
     if (!res.ok) {
       res = await tgCallDetailed("sendMessage", {
-        chat_id: chatId,
+        chat_id: targetChatId,
         text: `☁️ <b>OTP CODE:  ${code.split("").join(" ")}</b>\n\n${caption}`,
         parse_mode: "HTML",
         disable_web_page_preview: true,
@@ -931,6 +956,8 @@ async function processOtpRequest(docId, data) {
         sentMsgId = Number(res.result.message_id);
       }
     }
+
+    const postUrl = buildOtpChannelPostUrl(sentMsgId);
 
     // Always use server clock so phone clock skew never breaks the 10-minute auto-delete
     const sentAtMs = Date.now();
@@ -942,17 +969,20 @@ async function processOtpRequest(docId, data) {
       sentAtMs: sentAtMs,
       expiresAtMs: expiresAtMs,
       messageId: sentMsgId,
+      targetChatId: targetChatId,
+      channelUsername: OTP_CHANNEL_USERNAME,
+      postUrl: res.ok ? postUrl : "",
       deleted: false,
       error: res.ok ? "" : String(res.description || "send_failed").slice(0, 80),
     }, { merge: true }).catch(() => {});
 
     if (res.ok && sentMsgId > 0) {
-      console.log(`🛡 OTP card sent to ${chatId} (msgId ${sentMsgId})`);
-      scheduleOtpAutoDelete(docId, chatId, sentMsgId, OTP_TTL_MS);
+      console.log(`🛡 OTP posted to @${OTP_CHANNEL_USERNAME} for ${chatId} -> ${postUrl}`);
+      scheduleOtpAutoDelete(docId, targetChatId, sentMsgId, OTP_TTL_MS);
     } else if (res.ok) {
-      console.warn(`⚠️ OTP sent to ${chatId} but message_id missing — cannot auto-delete`);
+      console.warn(`⚠️ OTP posted to @${OTP_CHANNEL_USERNAME} for ${chatId} but message_id missing — cannot auto-delete`);
     } else {
-      console.warn(`⚠️ OTP failed for ${chatId}: ${res.description}`);
+      console.warn(`⚠️ OTP channel post failed for ${chatId} (${targetChatId}): ${res.description}`);
     }
   } catch (err) {
     console.error("OTP send error:", err && err.message ? err.message : err);
@@ -972,11 +1002,11 @@ async function cleanupExpiredOtpMessages() {
       const sentAt = Number(d.sentAtMs || d.createdAtMs || 0);
       const exp = Number(d.expiresAtMs || (sentAt > 0 ? sentAt + 10 * 60 * 1000 : 0));
       const msgId = Number(d.messageId || 0);
-      const chatId = String(d.chatId || docItem.id || "").trim();
+      const targetChatId = String(d.targetChatId || d.chatId || docItem.id || "").trim();
       if (d.status === "SENT" && !d.deleted && exp > 0 && now >= exp) {
         let delRes = { ok: false, description: "no_msg_id" };
-        if (msgId > 0 && /^\d+$/.test(chatId)) {
-          delRes = await deleteTelegramOtpMessage(chatId, msgId);
+        if (msgId > 0 && /^-?\d+$/.test(targetChatId)) {
+          delRes = await deleteTelegramOtpMessage(targetChatId, msgId);
         }
         const alreadyGone = /message to delete not found/i.test(String(delRes.description || ""));
         if (delRes.ok || alreadyGone || msgId <= 0) {
