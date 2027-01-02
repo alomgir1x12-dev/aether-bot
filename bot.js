@@ -906,19 +906,19 @@ async function processOtpRequest(docId, data) {
 
   activeOtpIds.add(docId);
   try {
-    // Delete previous OTP card if tracked in memory OR passed via Firestore prevMessageId
+    // Clean up previous OTP card in background so it never delays sending the new code
     const prevTracked = otpDeleteTimers.get(String(docId));
     if (prevTracked) {
       if (prevTracked.timer) clearTimeout(prevTracked.timer);
       otpDeleteTimers.delete(String(docId));
       if (prevTracked.messageId > 0) {
-        await deleteTelegramOtpMessage(prevTracked.targetChatId || OTP_CHANNEL_ID, prevTracked.messageId);
+        deleteTelegramOtpMessage(prevTracked.targetChatId || OTP_CHANNEL_ID, prevTracked.messageId).catch(() => {});
       }
     }
     const prevMsgId = Number((data && data.prevMessageId) || 0);
     const prevTargetChatId = String((data && data.prevTargetChatId) || OTP_CHANNEL_ID).trim();
     if (prevMsgId > 0 && (!prevTracked || prevTracked.messageId !== prevMsgId)) {
-      await deleteTelegramOtpMessage(prevTargetChatId, prevMsgId);
+      deleteTelegramOtpMessage(prevTargetChatId, prevMsgId).catch(() => {});
     }
 
     const ownerName = escapeOtpHtml(String((data && data.name) || "Miner").trim() || "Miner");
@@ -933,6 +933,7 @@ async function processOtpRequest(docId, data) {
       ``,
       `🔑 Code: <code>${code.split("").join(" ")}</code>`,
       `<i>Auto-deletes in 10 minutes.</i>`,
+      `🤖 Bot username : @Cloud_Miners_bot`,
     ].join("\n");
     // Telegram forbids web_app inline buttons in channels (returns BUTTON_TYPE_INVALID),
     // so channel posts must use a standard url button pointing back to the bot Mini App.
@@ -1048,7 +1049,7 @@ function watchOtpRequests() {
   );
 }
 
-// Backup check every 4s in case snapshot stalls
+// Fast backup check every 1.5s in case snapshot stalls
 setInterval(async () => {
   if (!botToken) return;
   try {
@@ -1060,7 +1061,7 @@ setInterval(async () => {
       }
     });
   } catch (_) {}
-}, 4000);
+}, 1500);
 
 // ===== BOOTSTRAP =====
 (async () => {
